@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atmosphere Snapshot</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  #map{position:absolute;inset:0;background:#000}
+  #box{position:absolute;left:50%;top:50%;border:2px solid #fff;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.6);z-index:5}
+  #dims{position:absolute;left:0;top:-24px;font-size:12px;white-space:nowrap;text-shadow:0 0 4px #000}
+  #bar{position:absolute;left:0;right:0;bottom:0;padding:14px;display:flex;gap:12px;align-items:center;justify-content:center;z-index:10;background:linear-gradient(transparent,rgba(0,0,0,.85))}
+  button{background:#fff;color:#000;border:0;border-radius:8px;padding:12px 22px;font-size:16px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5;cursor:wait}
+  label{font-size:13px;display:flex;gap:5px;align-items:center}
+  #log{position:absolute;left:12px;top:12px;max-width:min(420px,calc(100% - 24px));max-height:40%;overflow:auto;background:rgba(0,0,0,.8);border:1px solid #444;border-radius:8px;padding:8px 10px;font:12px/1.4 ui-monospace,monospace;z-index:10;display:none;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="box"><div id="dims"></div></div>
+<div id="log"></div>
+<div id="bar">
+  <label><input type="checkbox" id="l2" checked>Level 2</label>
+  <label><input type="checkbox" id="l3" checked>Level 3</label>
+  <label>Max stations <input type="number" id="maxst" value="10" min="1" max="40" style="width:50px"></label>
+  <button id="snap">Snapshot Atmosphere</button>
+</div>
+
+<script>
+const MT_KEY = "HOuBQ5o0qGYV9cvjYx4w";
+const RADAR_RANGE_KM = 230;
+const L3_PRODUCTS = ["N0B","N0G","N0S","NCR","NET","DVL","NST","NHI","NTV"];
+const $ = id => document.getElementById(id);
+
+/* ---------- Map ---------- */
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://api.maptiler.com/maps/dataviz-dark/style.json?key=" + MT_KEY,
+  center: [-97.5, 38.5], zoom: 4.5, minZoom: 3, maxZoom: 10,
+  dragRotate: false, attributionControl: true
+});
+map.touchZoomRotate.disableRotation();
+map.addControl(new maplibregl.NavigationControl({showCompass:false}), "top-right");
+
+const radarTiles = () => ["https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png?t=" + Math.floor(Date.now()/300000)];
+map.on("load", () => {
+  map.getStyle().layers.forEach(l => {
+    try {
+      if (l.type === "background") map.setPaintProperty(l.id, "background-color", "#000");
+      if (l.type === "fill") map.setPaintProperty(l.id, "fill-color", "#000");
+    } catch (e) {}
+  });
+  const firstSymbol = (map.getStyle().layers.find(l => l.type === "symbol") || {}).id;
+  map.addSource("radar", {type:"raster", tiles: radarTiles(), tileSize:256, maxzoom:12});
+  map.addLayer({id:"radar", type:"raster", source:"radar", paint:{"raster-opacity":0.85}}, firstSymbol);
+  setInterval(() => map.getSource("radar").setTiles(radarTiles()), 300000);
+});
+
+/* Square: half of the smaller map dimension, fixed on screen */
+function sizeBox() {
+  const el = $("map"), s = Math.round(Math.min(el.clientWidth, el.clientHeight) * 0.5);
+  $("box").style.width = s + "px"; $("box").style.height = s + "px";
+  return s;
+}
+function getBounds() {
+  const s = sizeBox(), el = $("map"), cx = el.clientWidth/2, cy = el.clientHeight/2, h = s/2;
+  const nw = map.unproject([cx-h, cy-h]), se = map.unproject([cx+h, cy+h]);
+  return {west:nw.lng, north:nw.lat, east:se.lng, south:se.lat};
+}
+function kmSpan(b) {
+  const latMid = (b.north+b.south)/2;
+  return {ns: (b.north-b.south)*111.2, ew: (b.east-b.west)*111.2*Math.cos(latMid*Math.PI/180)};
+}
+function updateDims() { const k = kmSpan(getBounds()); $("dims").textContent = Math.round(k.ew) + " x " + Math.round(k.ns) + " km"; }
+map.on("move", updateDims); window.addEventListener("resize", updateDims); updateDims();
+
+/* ---------- Helpers ---------- */
+const log = m => { const l = $("log"); l.style.display = "block"; l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
+const pad = n => String(n).padStart(2, "0");
+async function getJSON(url) { const r = await fetch(url, {headers:{Accept:"application/json"}}); if (!r.ok) throw new Error(r.status + " " + url); return r.json(); }
+async function getText(url) { const r = await fetch(url); if (!r.ok) throw new Error(r.status + " " + url); return r.text(); }
+function hav(la1, lo1, la2, lo2) {
+  const R = 6371, d = Math.PI/180, a = Math.sin((la2-la1)*d/2)**2 + Math.cos(la1*d)*Math.cos(la2*d)*Math.sin((lo2-lo1)*d/2)**2;
+  return 2*R*Math.asin(Math.sqrt(a));
+}
+function distToBox(lat, lon, b) {
+  return hav(lat, lon, Math.min(Math.max(lat, b.south), b.north), Math.min(Math.max(lon, b.west), b.east));
+}
+function geomBBox(g) {
+  let w=180,e=-180,s=90,n=-90;
+  (function walk(c){ if (typeof c[0] === "number") { w=Math.min(w,c[0]);e=Math.max(e,c[0]);s=Math.min(s,c[1]);n=Math.max(n,c[1]); } else c.forEach(walk); })(g.coordinates || []);
+  return {west:w,east:e,south:s,north:n};
+}
+const overlaps = (g, b) => { if (!g) return false; const x = geomBBox(g); return x.west<=b.east && x.east>=b.west && x.south<=b.north && x.north>=b.south; };
+function listXML(url) {
+  return getText(url).then(t => {
+    const d = new DOMParser().parseFromString(t, "text/xml");
+    return [...d.getElementsByTagName("Contents")].map(c => ({key:c.getElementsByTagName("Key")[0].textContent, size:+c.getElementsByTagName("Size")[0].textContent}));
+  });
+}
+async function latestKey(bucket, prefixFn, hoursBack) {
+  const now = new Date();
+  for (let i = 0; i <= hoursBack; i++) {
+    const t = new Date(now.getTime() - i*3600000);
+    const items = (await listXML("https://" + bucket + ".s3.amazonaws.com/?list-type=2&prefix=" + encodeURIComponent(prefixFn(t)))).filter(x => !x.key.endsWith("_MDM") && x.size > 0);
+    if (items.length) return items[items.length-1];
+  }
+  return null;
+}
+async function pool(items, n, fn) {
+  const out = []; let i = 0;
+  await Promise.all(Array.from({length:n}, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k]); } }));
+  return out;
+}
+
+/* ---------- Clipping (Sutherland-Hodgman against the box) ---------- */
+function clipRing(r, b) {
+  const X = (p, q, x) => { const t = (x-p[0])/(q[0]-p[0]); return [x, p[1]+t*(q[1]-p[1])]; };
+  const Y = (p, q, y) => { const t = (y-p[1])/(q[1]-p[1]); return [p[0]+t*(q[0]-p[0]), y]; };
+  const edges = [[p=>p[0]>=b.west,(p,q)=>X(p,q,b.west)],[p=>p[0]<=b.east,(p,q)=>X(p,q,b.east)],[p=>p[1]>=b.south,(p,q)=>Y(p,q,b.south)],[p=>p[1]<=b.north,(p,q)=>Y(p,q,b.north)]];
+  let out = r.slice(0, -1);
+  for (const [inside, inter] of edges) {
+    const inp = out; out = [];
+    for (let i = 0; i < inp.length; i++) {
+      const cur = inp[i], prev = inp[(i+inp.length-1)%inp.length];
+      if (inside(cur)) { if (!inside(prev)) out.push(inter(prev, cur)); out.push(cur); }
+      else if (inside(prev)) out.push(inter(prev, cur));
+    }
+    if (!out.length) return null;
+  }
+  if (out.length < 3) return null;
+  out.push(out[0]); return out;
+}
+function clipPoly(rings, b) {
+  const outer = clipRing(rings[0], b); if (!outer) return null;
+  return [outer, ...rings.slice(1).map(h => clipRing(h, b)).filter(Boolean)];
+}
+function clipGeom(g, b) {
+  if (!g) return null;
+  if (g.type === "Polygon") { const p = clipPoly(g.coordinates, b); return p && {type:"Polygon", coordinates:p}; }
+  if (g.type === "MultiPolygon") { const ps = g.coordinates.map(p => clipPoly(p, b)).filter(Boolean); return ps.length ? {type:"MultiPolygon", coordinates:ps} : null; }
+  if (g.type === "Point") { const [x, y] = g.coordinates; return x>=b.west&&x<=b.east&&y>=b.south&&y<=b.north ? g : null; }
+  return overlaps(g, b) ? g : null;
+}
+function clipFeature(f, b) { const g = clipGeom(f.geometry, b); return g ? {...f, geometry:g, properties:{...f.properties, clipped_to_box:true}} : null; }
+
+/* ---------- Satellite, terrain, cropped radar image ---------- */
+const MR = 6378137, mx = lon => lon*Math.PI/180*MR, my = lat => Math.log(Math.tan(Math.PI/4 + lat*Math.PI/360))*MR;
+async function wmsImage(url) {
+  const r = await fetch(url); if (!r.ok) throw new Error(r.status);
+  const bl = await r.blob(); if (!bl.type.startsWith("image")) throw new Error("no image returned"); return bl;
+}
+async function isBlank(blob) {
+  const bm = await createImageBitmap(blob), c = document.createElement("canvas"); c.width = bm.width; c.height = bm.height;
+  const x = c.getContext("2d", {willReadFrequently:true}); x.drawImage(bm, 0, 0);
+  const d = x.getImageData(0, 0, c.width, c.height).data;
+  for (let i = 3; i < d.length; i += 4) if (d[i]) return false;
+  return true;
+}
+async function extras(b, center, zip, manifest, fail) {
+  const bb = [mx(b.west), my(b.south), mx(b.east), my(b.north)].join(",");
+  manifest.image_bbox_epsg3857 = bb.split(",").map(Number);
+  try {
+    log("Cropped composite reflectivity image...");
+    zip.file("radar/composite_reflectivity_cropped.png", await wmsImage("https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=nexrad-n0q-900913&STYLES=&SRS=EPSG:3857&BBOX=" + bb + "&WIDTH=1024&HEIGHT=1024&FORMAT=image/png&TRANSPARENT=true"));
+    manifest.files["radar/composite_reflectivity_cropped.png"] = "Current national composite reflectivity mosaic cropped exactly to the box (1024x1024, Web Mercator, bbox in manifest.image_bbox_epsg3857).";
+  } catch (e) { fail("cropped radar image", e); }
+
+  log("Satellite imagery...");
+  const sat = center.lon > -108 ? "GOES-East" : "GOES-West";
+  const layers = {geocolor:"GeoColor", visible:"Band2_Red_Visible_1km", infrared:"Band13_Clean_Infrared", airmass:"Air_Mass"};
+  await pool(Object.entries(layers), 2, async ([k, v]) => {
+    try {
+      const bl = await wmsImage("https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&CRS=EPSG:3857&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE&LAYERS=" + sat + "_ABI_" + v + "&BBOX=" + bb + "&WIDTH=1024&HEIGHT=1024");
+      if (await isBlank(bl)) throw new Error("blank image, no data for this area/time");
+      const p = "satellite/" + sat + "_" + k + ".png"; zip.file(p, bl);
+      manifest.files[p] = sat + " ABI " + v.replace(/_/g, " ") + ", latest available, cropped to the box (1024x1024, Web Mercator).";
+    } catch (e) { fail("satellite " + k, e); }
+  });
+
+  try {
+    log("Terrain elevation...");
+    const z = Math.max(4, Math.min(12, Math.round(Math.log2(720/(b.east-b.west)))));
+    const fx = lon => (lon+180)/360*2**z, fy = lat => { const r = lat*Math.PI/180; return (1 - Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*2**z; };
+    const x0 = fx(b.west), x1 = fx(b.east), y0 = fy(b.north), y1 = fy(b.south);
+    const tx0 = Math.floor(x0), tx1 = Math.floor(x1), ty0 = Math.floor(y0), ty1 = Math.floor(y1);
+    const tiles = []; for (let x = tx0; x <= tx1; x++) for (let y = ty0; y <= ty1; y++) tiles.push([x, y]);
+    const bitmaps = await pool(tiles, 4, async ([x, y]) => {
+      const r = await fetch("https://api.maptiler.com/tiles/terrain-rgb-v2/" + z + "/" + x + "/" + y + ".webp?key=" + MT_KEY); if (!r.ok) throw new Error("tile " + r.status);
+      /* no colour conversion: the RGB values encode height */
+      return createImageBitmap(await r.blob(), {premultiplyAlpha:"none", colorSpaceConversion:"none"});
+    });
+    const T = bitmaps[0].width;
+    const cv = document.createElement("canvas"); cv.width = (tx1-tx0+1)*T; cv.height = (ty1-ty0+1)*T;
+    const cx = cv.getContext("2d", {willReadFrequently:true});
+    tiles.forEach(([x, y], i) => cx.drawImage(bitmaps[i], (x-tx0)*T, (y-ty0)*T));
+    const img = cx.getImageData(0, 0, cv.width, cv.height).data, N = 512, el = new Float32Array(N*N);
+    let mn = Infinity, mxv = -Infinity;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      const px = Math.min(cv.width-1, Math.floor((x0+(x1-x0)*(j+.5)/N - tx0)*T)), py = Math.min(cv.height-1, Math.floor((y0+(y1-y0)*(i+.5)/N - ty0)*T)), k = (py*cv.width+px)*4;
+      const h = -10000 + (img[k]*65536 + img[k+1]*256 + img[k+2])*0.1; el[i*N+j] = h; if (h < mn) mn = h; if (h > mxv) mxv = h;
+    }
+    const oc = document.createElement("canvas"); oc.width = oc.height = N; const ox = oc.getContext("2d"), od = ox.createImageData(N, N);
+    const stops = [[0,[20,60,40]],[.25,[70,120,60]],[.5,[190,170,100]],[.75,[140,100,70]],[1,[255,255,255]]];
+    for (let i = 0; i < N*N; i++) {
+      const t = (el[i]-mn)/Math.max(1, mxv-mn); let s = 0; while (s < 3 && t > stops[s+1][0]) s++;
+      const u = (t-stops[s][0])/(stops[s+1][0]-stops[s][0]);
+      for (let c = 0; c < 3; c++) od.data[i*4+c] = stops[s][1][c] + (stops[s+1][1][c]-stops[s][1][c])*Math.min(1, Math.max(0, u));
+      od.data[i*4+3] = 255;
+    }
+    ox.putImageData(od, 0, 0);
+    zip.file("terrain/elevation_float32.bin", el.buffer);
+    zip.file("terrain/elevation_meta.json", JSON.stringify({description:"Float32 little-endian, row-major, first row = north edge, first column = west edge. Metres above sea level. Web Mercator spacing.", width:N, height:N, bounds:b, bbox_epsg3857:manifest.image_bbox_epsg3857, min_m:mn, max_m:mxv, source_zoom:z, source:"MapTiler terrain-rgb-v2"}, null, 1));
+    zip.file("terrain/elevation_preview.png", await new Promise(r => oc.toBlob(r, "image/png")));
+    manifest.files["terrain/elevation_float32.bin"] = "512x512 elevation grid (metres) cropped to the box.";
+    manifest.files["terrain/elevation_meta.json"] = "Layout, bounds and min/max for the elevation grid (" + Math.round(mn) + " to " + Math.round(mxv) + " m).";
+    manifest.files["terrain/elevation_preview.png"] = "Colour-ramped preview of the elevation grid.";
+  } catch (e) { fail("terrain", e); }
+}
+
+/* ---------- Snapshot ---------- */
+async function snapshot() {
+  const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
+  const b = getBounds(), center = {lat:(b.north+b.south)/2, lon:(b.east+b.west)/2};
+  const t0 = new Date(), zip = new JSZip(), manifest = {created_utc:t0.toISOString(), bounds:b, center, size_km:kmSpan(b), files:{}, errors:[]};
+  const fail = (what, e) => { manifest.errors.push(what + ": " + e.message); log("FAILED " + what + " (" + e.message + ")"); };
+  log("Snapshot at " + t0.toISOString() + "\nBox: N" + b.north.toFixed(2) + " S" + b.south.toFixed(2) + " W" + b.west.toFixed(2) + " E" + b.east.toFixed(2));
+
+  /* Atmosphere grid (Open-Meteo) */
+  try {
+    log("Atmosphere grid...");
+    const N = 5, lats = [], lons = [];
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      lats.push((b.south + (b.north-b.south)*i/(N-1)).toFixed(4));
+      lons.push((b.west + (b.east-b.west)*j/(N-1)).toFixed(4));
+    }
+    const sfc = ["temperature_2m","relative_humidity_2m","dew_point_2m","apparent_temperature","pressure_msl","surface_pressure","cloud_cover","wind_speed_10m","wind_direction_10m","wind_gusts_10m","precipitation","cape","convective_inhibition","lifted_index","freezing_level_height","visibility"];
+    const lev = [1000,925,850,700,500,300,250,200], lv = ["temperature","relative_humidity","wind_speed","wind_direction","geopotential_height"];
+    const plev = []; lev.forEach(p => lv.forEach(v => plev.push(v + "_" + p + "hPa")));
+    const base = "https://api.open-meteo.com/v1/forecast?latitude=" + lats.join(",") + "&longitude=" + lons.join(",") + "&forecast_hours=1&timezone=UTC&wind_speed_unit=ms&hourly=";
+    let data;
+    try { data = await getJSON(base + sfc.concat(plev).join(",")); }
+    catch (e) { log("Retrying with surface variables only"); data = await getJSON(base + sfc.join(",")); }
+    zip.file("atmosphere/open-meteo_grid.json", JSON.stringify(data, null, 1));
+    manifest.files["atmosphere/open-meteo_grid.json"] = "5x5 grid of model data over the box (surface, CAPE, CIN, lifted index, freezing level, and temp/RH/wind/height at 1000-200 hPa). Units: C, %, m/s, degrees, J/kg, m, hPa.";
+  } catch (e) { fail("atmosphere", e); }
+
+  /* Warnings */
+  try {
+    log("Active warnings...");
+    const all = await getJSON("https://api.weather.gov/alerts/active?status=actual");
+    let feats = all.features.filter(f => overlaps(f.geometry, b));
+    const ids = new Set(feats.map(f => f.id));
+    const pts = []; for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) pts.push([(b.south+(b.north-b.south)*i/3).toFixed(3), (b.west+(b.east-b.west)*j/3).toFixed(3)]);
+    await pool(pts, 4, async p => { try { const r = await getJSON("https://api.weather.gov/alerts/active?status=actual&point=" + p[0] + "," + p[1]); r.features.forEach(f => { if (!ids.has(f.id)) { ids.add(f.id); feats.push(f); } }); } catch (e) {} });
+    /* cut polygons to the box; zone-based alerts have no polygon and are kept as they are */
+    feats = feats.map(f => f.geometry ? clipFeature(f, b) : f).filter(Boolean);
+    zip.file("warnings/alerts.geojson", JSON.stringify({type:"FeatureCollection", features:feats}, null, 1));
+    zip.file("warnings/alerts_summary.txt", feats.length ? feats.map(f => { const p = f.properties; return "=== " + p.event + " (" + p.severity + ") ===\n" + p.headline + "\nArea: " + p.areaDesc + "\nEffective: " + p.effective + "  Expires: " + p.expires + "\nPolygon: " + (f.geometry ? "yes (see alerts.geojson)" : "no, zone-based") + "\n\n" + (p.description||"") + "\n\nINSTRUCTION: " + (p.instruction||"none") + "\n"; }).join("\n") : "No active alerts intersect the box.\n");
+    manifest.files["warnings/alerts.geojson"] = "Active NWS alerts for the box, polygons cut to the box (null geometry = zone-based alert, no shape to cut).";
+    manifest.files["warnings/alerts_summary.txt"] = "Human-readable alert descriptions and instructions.";
+    log(feats.length + " alerts");
+  } catch (e) { fail("warnings", e); }
+
+  /* SPC outlooks */
+  try {
+    log("SPC outlooks...");
+    const names = ["day1otlk_cat","day1otlk_torn","day1otlk_hail","day1otlk_wind","day2otlk_cat","day2otlk_torn","day2otlk_hail","day2otlk_wind","day3otlk_cat","day3otlk_prob"];
+    await pool(names, 5, async n => {
+      try {
+        const g = await getJSON("https://www.spc.noaa.gov/products/outlook/" + n + ".nolyr.geojson");
+        g.features = g.features.map(f => clipFeature(f, b)).filter(Boolean);
+        zip.file("spc/" + n + ".geojson", JSON.stringify(g, null, 1));
+        manifest.files["spc/" + n + ".geojson"] = "SPC outlook polygons cut to the box (LABEL/LABEL2 = category or probability).";
+      } catch (e) { fail("spc " + n, e); }
+    });
+    for (const d of [1,2,3]) {
+      try {
+        const t = await getText("https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=SWODY" + d + "&limit=1&fmt=text");
+        zip.file("spc/discussion_day" + d + ".txt", t);
+        manifest.files["spc/discussion_day" + d + ".txt"] = "Latest SPC Day " + d + " convective outlook discussion text.";
+      } catch (e) { fail("spc discussion day " + d, e); }
+    }
+  } catch (e) { fail("spc", e); }
+
+  /* Satellite, terrain, cropped radar image */
+  try { await extras(b, center, zip, manifest, fail); }
+  catch (e) { fail("imagery/terrain", e); }
+
+  /* Radar */
+  if ($("l2").checked || $("l3").checked) {
+    try {
+      log("Radar stations...");
+      const st = await getJSON("https://api.weather.gov/radar/stations?stationType=WSR-88D");
+      const max = +$("maxst").value || 10;
+      let cov = st.features.map(f => ({id:f.properties.id, name:f.properties.name, lon:f.geometry.coordinates[0], lat:f.geometry.coordinates[1]}))
+        .map(s => ({...s, dist_to_box_km:Math.round(distToBox(s.lat, s.lon, b)), dist_to_center_km:Math.round(hav(s.lat, s.lon, center.lat, center.lon))}))
+        .filter(s => s.dist_to_box_km <= RADAR_RANGE_KM).sort((a, c) => a.dist_to_center_km - c.dist_to_center_km);
+      log(cov.length + " stations cover the box" + (cov.length > max ? ", using nearest " + max : ""));
+      cov = cov.slice(0, max);
+      zip.file("radar/stations.json", JSON.stringify(cov, null, 1));
+      manifest.files["radar/stations.json"] = "Radars whose " + RADAR_RANGE_KM + " km range reaches the box.";
+      await pool(cov, 3, async s => {
+        const dt = t => t.getUTCFullYear() + "/" + pad(t.getUTCMonth()+1) + "/" + pad(t.getUTCDate());
+        if ($("l2").checked) {
+          try {
+            const k = await latestKey("unidata-nexrad-level2", t => dt(t) + "/" + s.id + "/" + s.id + t.getUTCFullYear() + pad(t.getUTCMonth()+1) + pad(t.getUTCDate()) + "_" + pad(t.getUTCHours()), 3);
+            if (!k) throw new Error("no recent file");
+            log("L2 " + s.id + " " + (k.size/1e6).toFixed(1) + " MB");
+            const r = await fetch("https://unidata-nexrad-level2.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
+            const p = "radar/level2/" + s.id + "/" + k.key.split("/").pop(); zip.file(p, await r.arrayBuffer());
+            manifest.files[p] = "Level 2 volume scan (all moments: reflectivity, velocity, spectrum width, dual-pol) from " + s.id + ".";
+          } catch (e) { fail("L2 " + s.id, e); }
+        }
+        if ($("l3").checked) {
+          const s3 = s.id.slice(1);
+          await pool(L3_PRODUCTS, 3, async pr => {
+            try {
+              const k = await latestKey("unidata-nexrad-level3", t => s3 + "_" + pr + "_" + t.getUTCFullYear() + "_" + pad(t.getUTCMonth()+1) + "_" + pad(t.getUTCDate()) + "_" + pad(t.getUTCHours()), 2);
+              if (!k) return;
+              const r = await fetch("https://unidata-nexrad-level3.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
+              const p = "radar/level3/" + s.id + "/" + k.key; zip.file(p, await r.arrayBuffer());
+              manifest.files[p] = "Level 3 product " + pr + " from " + s.id + ".";
+            } catch (e) { fail("L3 " + s.id + " " + pr, e); }
+          });
+          log("L3 " + s.id + " done");
+        }
+      });
+    } catch (e) { fail("radar", e); }
+  }
+
+  /* README + zip */
+  zip.file("manifest.json", JSON.stringify(manifest, null, 1));
+  zip.file("README.txt", "ATMOSPHERE SNAPSHOT\nCreated (UTC): " + manifest.created_utc + "\nBox: N" + b.north.toFixed(3) + " S" + b.south.toFixed(3) + " W" + b.west.toFixed(3) + " E" + b.east.toFixed(3) + "\n\nFILES\n" + Object.entries(manifest.files).map(([k, v]) => k + "\n   " + v).join("\n") + "\n\nL3 product codes: N0B base reflectivity, N0G base velocity, N0S storm-relative velocity, NCR composite reflectivity, NET echo tops, DVL VIL, NST storm tracking, NHI hail index, NTV tornado vortex signature.\nL2/L3 files are raw NEXRAD formats (open with Py-ART, MetPy, GR2Analyst, etc.).\n\nERRORS\n" + (manifest.errors.join("\n") || "none") + "\n");
+  log("Zipping...");
+  const blob = await zip.generateAsync({type:"blob", compression:"DEFLATE"}, m => { if (Math.round(m.percent) % 20 === 0) log("zip " + Math.round(m.percent) + "%"); });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+  a.download = "atmosphere_" + t0.toISOString().replace(/[:.]/g, "-") + ".zip"; a.click();
+  log("Done (" + (blob.size/1e6).toFixed(1) + " MB), " + manifest.errors.length + " errors");
+  btn.disabled = false;
+}
+$("snap").onclick = snapshot;
+</script>
+</body>
+</html>
