@@ -9,7 +9,19 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <style>
   html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  #left{position:absolute;inset:0}
   #map{position:absolute;inset:0;background:#000}
+  #right{display:none;position:absolute;top:0;bottom:0;right:0;width:50%;border-left:2px solid #444;box-sizing:border-box;background:#000;z-index:6}
+  #map2{position:absolute;inset:0}
+  #vhead{position:absolute;left:8px;right:8px;top:8px;z-index:2;display:flex;flex-direction:column;gap:6px}
+  #vhead select{background:#111;color:#fff;border:1px solid #666;border-radius:6px;padding:8px;font-size:14px;width:100%}
+  #vrow{display:flex;gap:6px}
+  #vclose{padding:6px 12px}
+  #vnote{font-size:12px;text-shadow:0 0 4px #000}
+  #vtext{display:none;position:absolute;left:8px;right:8px;top:90px;bottom:90px;overflow:auto;background:rgba(0,0,0,.92);padding:8px;font-size:12px;white-space:pre-wrap;z-index:2;margin:0}
+  body.split #left{right:50%}
+  body.split #right{display:block}
+  @media (max-width:700px){body.split #left{right:0;bottom:60%}body.split #right{top:40%;width:100%}}
   #box{position:absolute;left:50%;top:50%;border:2px solid #fff;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.6);z-index:5}
   #dims{position:absolute;left:0;top:-24px;font-size:12px;white-space:nowrap;text-shadow:0 0 4px #000}
   #bar{position:absolute;left:0;right:0;bottom:0;padding:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;z-index:10;background:linear-gradient(transparent,rgba(0,0,0,.85))}
@@ -20,8 +32,19 @@
 </style>
 </head>
 <body>
-<div id="map"></div>
-<div id="box"><div id="dims"></div></div>
+<div id="left">
+  <div id="map"></div>
+  <div id="box"><div id="dims"></div></div>
+</div>
+<div id="right">
+  <div id="map2"></div>
+  <div id="vhead">
+    <div id="vrow"><select id="vsel" aria-label="Product"></select><button id="vclose" aria-label="Close viewer">X</button></div>
+    <select id="vvar" aria-label="Variable" style="display:none"></select>
+    <div id="vnote"></div>
+  </div>
+  <pre id="vtext"></pre>
+</div>
 <div id="log"></div>
 <div id="bar">
   <label><input type="checkbox" id="l2" checked>Level 2</label>
@@ -30,9 +53,12 @@
   <label><input type="checkbox" id="hrrr" checked>HRRR</label>
   <label><input type="checkbox" id="rrfs" checked>RRFS</label>
   <label><input type="checkbox" id="goes">All GOES data (large)</label>
+  <label><input type="checkbox" id="mrms" checked>MRMS</label>
+  <label>Open zip <input type="file" id="openzip" accept=".zip" style="width:190px"></label>
   <button id="snap">Snapshot Atmosphere</button>
 </div>
 
+<script src="decoders.js"></script>
 <script>
 const MT_KEY = "HOuBQ5o0qGYV9cvjYx4w";
 /* Paste your Cloudflare Worker address here, e.g. "https://name.account.workers.dev" */
@@ -360,6 +386,24 @@ async function goesSnapshot(center, now, zip, manifest, fail) {
   } catch (e) { fail("GOES data", e); }
 }
 
+/* ---------- MRMS composite reflectivity ---------- */
+async function mrmsSnapshot(now, zip, manifest, fail) {
+  try {
+    log("MRMS composite reflectivity...");
+    const day = t => t.getUTCFullYear() + pad(t.getUTCMonth()+1) + pad(t.getUTCDate());
+    let k;
+    for (let i = 0; i < 2 && !k; i++) {
+      const items = await listXML("https://noaa-mrms-pds.s3.amazonaws.com/?list-type=2&prefix=CONUS/MergedReflectivityQCComposite_00.50/" + day(new Date(now.getTime() - i*86400000)) + "/");
+      k = items[items.length-1];
+    }
+    if (!k) throw new Error("no recent file");
+    const r = await xfetch("https://noaa-mrms-pds.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
+    const p = "mrms/" + k.key.split("/").pop();
+    zip.file(p, await r.arrayBuffer(), {compression:"STORE"});
+    manifest.files[p] = "MRMS quality-controlled composite reflectivity, gzipped GRIB2, full CONUS.";
+  } catch (e) { fail("MRMS", e); }
+}
+
 /* ---------- Snapshot ---------- */
 async function snapshot() {
   const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
@@ -429,6 +473,8 @@ async function snapshot() {
   try { await extras(b, center, zip, manifest, fail); }
   catch (e) { fail("imagery/terrain", e); }
 
+  if ($("mrms").checked) await mrmsSnapshot(t0, zip, manifest, fail);
+
   /* Models */
   for (const id of ["hrrr","rrfs"]) if ($(id).checked) await modelSnapshot(id, t0, zip, manifest, fail);
 
@@ -485,8 +531,11 @@ async function snapshot() {
   a.download = "atmosphere_" + t0.toISOString().replace(/[:.]/g, "-") + ".zip"; a.click();
   log("Done (" + (blob.size/1e6).toFixed(1) + " MB), " + manifest.errors.length + " errors");
   btn.disabled = false;
+  try { $("log").style.display = "none"; await Viewer.load(zip); }
+  catch (e) { log("Viewer: " + e.message); }
 }
 $("snap").onclick = snapshot;
 </script>
+<script src="viewer.js"></script>
 </body>
 </html>
