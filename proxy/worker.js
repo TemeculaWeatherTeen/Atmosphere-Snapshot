@@ -2,6 +2,8 @@
 // Usage: https://<worker>.workers.dev/?url=<encoded https URL>
 const SITE = "https://temeculaweatherteen.github.io";
 const HOSTS = new Set([
+  "noaa-goes18.s3.amazonaws.com",
+  "noaa-goes19.s3.amazonaws.com",
   "noaa-hrrr-bdp-pds.s3.amazonaws.com",
   "noaa-rrfs-ops-pds.s3.amazonaws.com",
   "unidata-nexrad-level2.s3.amazonaws.com",

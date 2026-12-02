@@ -29,6 +29,7 @@
   <label>Max stations <input type="number" id="maxst" value="10" min="1" max="40" style="width:50px"></label>
   <label><input type="checkbox" id="hrrr" checked>HRRR</label>
   <label><input type="checkbox" id="rrfs" checked>RRFS</label>
+  <label><input type="checkbox" id="goes">All GOES data (large)</label>
   <button id="snap">Snapshot Atmosphere</button>
 </div>
 
@@ -298,6 +299,67 @@ async function modelSnapshot(id, now, zip, manifest, fail) {
   } catch (e) { fail(m.name, e); }
 }
 
+/* ---------- GOES NetCDF: newest file of every ABI product (CONUS, else full disk) + GLM lightning ---------- */
+async function goesProducts(base) {
+  const d = new DOMParser().parseFromString(await getText(base + "?list-type=2&delimiter=/"), "text/xml");
+  const all = [...d.getElementsByTagName("CommonPrefixes")].map(c => c.textContent.replace("/", ""));
+  const abi = all.filter(p => p.startsWith("ABI-"));
+  const conus = abi.filter(p => p.endsWith("C"));
+  const diskOnly = abi.filter(p => p.endsWith("F") && !conus.includes(p.slice(0, -1) + "C"));
+  return conus.concat(diskOnly, all.filter(p => p === "GLM-L2-LCFA"));
+}
+/* newest file per channel; GLM files are 20 s long, so keep the last 15 (about 5 minutes) */
+function newestFiles(product, items) {
+  const sorted = [...items].sort((a, b) => a.key.localeCompare(b.key));
+  if (product.startsWith("GLM")) return sorted.slice(-15);
+  const start = k => (k.match(/_s(\d+)_/) || [])[1] || "";
+  const by = new Map();
+  sorted.sort((a, b) => start(a.key).localeCompare(start(b.key)))
+    .forEach(x => by.set((x.key.match(/-M\d(C\d\d)_/) || [])[1] || "", x));
+  return [...by.values()];
+}
+async function goesFind(base, product, now) {
+  let found = [];
+  for (let i = 0; i <= 3; i++) {
+    const t = new Date(now.getTime() - i*3600000);
+    const doy = String(Math.floor((t - Date.UTC(t.getUTCFullYear(), 0, 1))/86400000) + 1).padStart(3, "0");
+    const items = await listXML(base + "?list-type=2&prefix=" + product + "/" + t.getUTCFullYear() + "/" + doy + "/" + pad(t.getUTCHours()) + "/");
+    found = items.concat(found);
+    /* look one hour further back so channels not yet posted this hour are still found */
+    if (found.length && i >= 1) break;
+  }
+  return newestFiles(product, found);
+}
+async function goesSnapshot(center, now, zip, manifest, fail) {
+  const east = center.lon > -108, name = east ? "GOES-East" : "GOES-West";
+  const base = "https://noaa-goes" + (east ? 19 : 18) + ".s3.amazonaws.com/";
+  try {
+    log(name + ": listing products...");
+    const products = await goesProducts(base);
+    const files = [];
+    await pool(products, 4, async p => {
+      try { (await goesFind(base, p, now)).forEach(f => files.push({...f, product:p})); }
+      catch (e) { fail("GOES list " + p, e); }
+    });
+    if (!files.length) throw new Error("no recent files");
+    const mb = Math.round(files.reduce((s, f) => s + f.size, 0)/1e6);
+    if (!confirm(name + ": " + files.length + " files, about " + mb + " MB. Large downloads can crash a phone browser. Download them?")) {
+      log("GOES data skipped"); return;
+    }
+    let done = 0;
+    await pool(files, 3, async f => {
+      try {
+        const r = await xfetch(base + f.key); if (!r.ok) throw new Error(r.status);
+        const p = "satellite/netcdf/" + f.product + "/" + f.key.split("/").pop();
+        /* NetCDF is already compressed inside */
+        zip.file(p, await r.arrayBuffer(), {compression:"STORE"});
+        manifest.files[p] = name + " " + f.product + " NetCDF, full sector (not cropped to the box).";
+      } catch (e) { fail("GOES " + f.key.split("/").pop(), e); }
+      if (++done % 10 === 0 || done === files.length) log("GOES " + done + "/" + files.length);
+    });
+  } catch (e) { fail("GOES data", e); }
+}
+
 /* ---------- Snapshot ---------- */
 async function snapshot() {
   const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
@@ -369,6 +431,8 @@ async function snapshot() {
 
   /* Models */
   for (const id of ["hrrr","rrfs"]) if ($(id).checked) await modelSnapshot(id, t0, zip, manifest, fail);
+
+  if ($("goes").checked) await goesSnapshot(center, t0, zip, manifest, fail);
 
   /* Radar */
   if ($("l2").checked || $("l3").checked) {
