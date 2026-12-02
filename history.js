@@ -16,19 +16,19 @@
     const date=$("hist-date").value, lat=+$("hist-lat").value, lon=+$("hist-lon").value, radius=+$("hist-radius").value;
     if(!date||!Number.isFinite(lat)||!Number.isFinite(lon)||!Number.isFinite(radius)||radius<=0){alert("Enter a valid date, center latitude/longitude, and radius.");return;}
     const btn=$("history-run");btn.disabled=true;$("log").textContent="";
-    const start=new Date(date+"T00:00:00Z"),zip=new JSZip(),manifest={archive_type:"historical_event",date_utc:date,center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
+    const start=new Date(date+"T00:00:00Z"),endDate=new Date(start.getTime()+86400000).toISOString().slice(0,10),zip=new JSZip(),manifest={archive_type:"historical_event",date_utc:date,center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
     const fail=(source,e)=>{manifest.errors.push(source+": "+e.message);say("FAILED "+source+": "+e.message);};
     const save=async(path,url,desc)=>{try{const data=await download(url);zip.file(path,data,{compression:"STORE"});manifest.files[path]=desc;return true;}catch(e){fail(path,e);return false;}};
     say("Historical archive for "+date+" UTC, centered "+lat+","+lon+" ±"+radius+" km.");
     // NWS warning archive: use IEM's date-indexed NWS text product archive for VTEC products.
     try{
-      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&date="+date+"&limit=500&fmt=txt";
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected UTC date; includes available warning and discussion text products.";
     }catch(e){fail("IEM warning/text archive",e);}
     // SPC mesoscale discussions: retrieve MCD products for the selected date; retain full text and an index.
     try{
-      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&date="+date+"&limit=500&fmt=txt";
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("mesoscale_discussions/"+date+"_MCD_archive.txt",t);
       const ids=[...t.matchAll(/Mesoscale Discussion\s*#?\s*(\d+)/gi)].map(x=>x[1]);
@@ -36,6 +36,22 @@
       manifest.files["mesoscale_discussions/"+date+"_MCD_archive.txt"]="All MCD text returned by IEM AFOS for the selected UTC date.";
       manifest.files["mesoscale_discussions/index.json"]="MCD number index extracted from the archived discussion text.";
     }catch(e){fail("SPC MCD archive",e);}
+    // WPC coded surface frontal positions (CODSUS): archive both standard and high-resolution bulletins independently.
+    // ASUS01 is the standard-resolution product; ASUS02 is the higher-resolution product.
+    const frontProducts=[{header:"ASUS01",label:"standard"},{header:"ASUS02",label:"high_resolution"}];
+    for(const fp of frontProducts){
+      try{
+        const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
+        const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+        const path="surface_analysis/CODSUS_"+fp.label+"_"+date+".txt";
+        if(!t.trim()){manifest.missing.push("WPC CODSUS "+fp.header+": no coded surface-front bulletins returned for selected date.");continue;}
+        zip.file(path,t);manifest.files[path]="WPC Coded Surface Frontal Positions (CODSUS), "+fp.label+" resolution, archived as raw NWS text; includes frontal boundaries and may include troughs and pressure centers.";
+        say("Surface fronts "+fp.header+": archived "+(t.match(/ASUS0[12]/g)||[]).length+" bulletin header(s).");
+      }catch(e){fail("WPC surface fronts CODSUS "+fp.header,e);}
+    }
+    // Also preserve the original WPC surface-analysis chart archive link for reference.
+    zip.file("surface_analysis/source.txt","WPC Surface Analysis Archive: https://www.wpc.ncep.noaa.gov/archives/web_pages/sfc/sfc_archive_maps.php\\nCODSUS text bulletins above preserve coded frontal positions; they are not raster screenshots.\\n");
+    manifest.files["surface_analysis/source.txt"]="Source and format notes for the WPC surface analysis archive.";
     // GLM full-day files; GLM is satellite optical groups/events/flashes, not ground-based stroke data.
     try{
       const base="https://noaa-goes19.s3.amazonaws.com/GLM-L2-LCFA/"+start.getUTCFullYear()+"/"+doy(start)+"/";
@@ -74,9 +90,9 @@
       }
       if(!near.length)manifest.missing.push("No WSR-88D station centers were within the requested radius; increase radius to include more distant radars.");
     }catch(e){fail("NEXRAD historical archive",e);}
-    manifest.source_notes={level2:"Archived independently from the Unidata NEXRAD Level II S3 archive.",level3:"Archived independently from the Unidata NEXRAD Level III S3 archive; not used as a fallback for Level II.",lightning:"GOES GLM measures optical lightning groups, events, and flashes; it is not a ground-based individual stroke network.",coverage:"A missing listing is not proof that the phenomenon did not occur. Historical provider coverage and retention vary."};
+    manifest.source_notes={surface_fronts:"WPC CODSUS coded surface frontal position bulletins archived separately at standard ASUS01 and high-resolution ASUS02 resolution when available. The bulletins describe analyzed fronts and may also include troughs and pressure centers.",level2:"Archived independently from the Unidata NEXRAD Level II S3 archive.",level3:"Archived independently from the Unidata NEXRAD Level III S3 archive; not used as a fallback for Level II.",lightning:"GOES GLM measures optical lightning groups, events, and flashes; it is not a ground-based individual stroke network.",coverage:"A missing listing is not proof that the phenomenon did not occur. Historical provider coverage and retention vary."};
     zip.file("manifest.json",JSON.stringify(manifest,null,2));
-    zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nUTC date: "+date+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
+    zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nUTC date: "+date+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\nSurface fronts are preserved as raw WPC CODSUS text bulletins at both standard and high resolution when available.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
     say("Building ZIP...");
     const blob=await zip.generateAsync({type:"blob",compression:"DEFLATE"});
     const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="atmosphere_history_"+date+".zip";a.click();
