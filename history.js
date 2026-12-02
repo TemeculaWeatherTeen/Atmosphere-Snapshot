@@ -36,7 +36,7 @@
     }catch(e){fail("IEM warning/text archive",e);}
     // SPC mesoscale discussions: retrieve MCD products for the selected date; retain full text and an index.
     try{
-      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+windowStart+"&edate="+windowEnd&limit=9999&fmt=text";
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("mesoscale_discussions/"+date+"_MCD_archive.txt",t);
       const ids=[...t.matchAll(/Mesoscale Discussion\s*#?\s*(\d+)/gi)].map(x=>x[1]);
