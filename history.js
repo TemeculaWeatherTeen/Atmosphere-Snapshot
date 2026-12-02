@@ -7,9 +7,10 @@
   const doy = d => String(Math.floor((Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate())-Date.UTC(d.getUTCFullYear(),0,1))/86400000)+1).padStart(3,"0");
   const products = ["N0B","N0G","N0S","N0C","N0H","N0X","NCR","NET","DVL","NST","NHI","NTV"];
   const stationsUrl = "https://api.weather.gov/radar/stations?stationType=WSR-88D";
-  async function json(url){const r=await fetch(url,{headers:{Accept:"application/geo+json,application/json"}});if(!r.ok)throw Error("HTTP "+r.status+" "+url);return r.json();}
-  async function xml(url){const r=await fetch(url);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text(),d=new DOMParser().parseFromString(t,"text/xml");return [...d.getElementsByTagName("Contents")].map(x=>({key:x.getElementsByTagName("Key")[0]?.textContent,size:+(x.getElementsByTagName("Size")[0]?.textContent||0)})).filter(x=>x.key&&x.size);}
-  async function download(url){const r=await fetch(url);if(!r.ok)throw Error("HTTP "+r.status);return r.arrayBuffer();}
+  async function timedFetch(url,options={}){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);try{return await fetch(url,{...options,signal:controller.signal});}catch(e){if(e.name==="AbortError")throw Error("Request timed out after 20 seconds");throw e;}finally{clearTimeout(timer);}}
+  async function json(url){const r=await timedFetch(url,{headers:{Accept:"application/geo+json,application/json"}});if(!r.ok)throw Error("HTTP "+r.status+" "+url);return r.json();}
+  async function xml(url){const r=await timedFetch(url);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text(),d=new DOMParser().parseFromString(t,"text/xml");return [...d.getElementsByTagName("Contents")].map(x=>({key:x.getElementsByTagName("Key")[0]?.textContent,size:+(x.getElementsByTagName("Size")[0]?.textContent||0)})).filter(x=>x.key&&x.size);}
+  async function download(url){const r=await timedFetch(url);if(!r.ok)throw Error("HTTP "+r.status);return r.arrayBuffer();}
   const say = s => { const l=$("log");l.style.display="block";l.textContent+=s+"\n";l.scrollTop=l.scrollHeight; };
   const inside=(lat,lon,cLat,cLon,km)=>{const a=Math.sin((lat-cLat)*Math.PI/360)**2+Math.cos(lat*Math.PI/180)*Math.cos(cLat*Math.PI/180)*Math.sin((lon-cLon)*Math.PI/360)**2;return 12742*Math.asin(Math.sqrt(a))<=km;};
   async function run(){
@@ -31,13 +32,13 @@
     // NWS warning archive: use IEM's date-indexed NWS text product archive for VTEC products.
     try{
       const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
-      const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+      const r=await timedFetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected ±3-hour UTC window; includes available warning and discussion text products.";
     }catch(e){fail("IEM warning/text archive",e);}
     // SPC mesoscale discussions: retrieve MCD products for the selected date; retain full text and an index.
     try{
       const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
-      const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+      const r=await timedFetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("mesoscale_discussions/"+date+"_MCD_archive.txt",t);
       const ids=[...t.matchAll(/Mesoscale Discussion\s*#?\s*(\d+)/gi)].map(x=>x[1]);
       zip.file("mesoscale_discussions/index.json",JSON.stringify({date_utc:date,discussion_numbers:[...new Set(ids)],source:"Iowa Environmental Mesonet AFOS archive",text_file:date+"_MCD_archive.txt"},null,2));
@@ -50,7 +51,7 @@
     for(const fp of frontProducts){
       try{
         const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
-        const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+        const r=await timedFetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
         const path="surface_analysis/CODSUS_"+fp.label+"_"+date+".txt";
         if(!t.trim()){manifest.missing.push("WPC CODSUS "+fp.header+": no coded surface-front bulletins returned for selected date.");continue;}
         zip.file(path,t);manifest.files[path]="WPC Coded Surface Frontal Positions (CODSUS), "+fp.label+" resolution, archived as raw NWS text; includes frontal boundaries and may include troughs and pressure centers.";
@@ -74,6 +75,7 @@
       zip.file("radar/stations.json",JSON.stringify(near,null,2));manifest.files["radar/stations.json"]="WSR-88D stations within the requested radius (station coordinates).";
       say(near.length+" radar stations within "+radius+" km.");
       for(const s of near){
+        say("Starting radar station "+s.id+" ("+s.name+").");
         // Level II archive: enumerate each hour's station prefix; this source is independent of L3.
         const id=s.id,level2Base="https://unidata-nexrad-level2.s3.amazonaws.com/";
         let l2=[];
@@ -81,18 +83,21 @@
           const prefix=date.replaceAll("-","/")+"/"+id+"/"+id+date.replaceAll("-","")+"_"+pad(h);
           try{l2.push(...await xml(level2Base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level II "+id+" "+pad(h)+"Z: "+e.message);}
         }
+        say("Level II "+id+": "+l2.length+" scan files listed.");
         if(!l2.length)manifest.missing.push("Level II "+id+": no scans listed for selected date.");
         for(const f of l2){const n=f.key.split("/").pop();await save("radar/level2/"+id+"/"+n,level2Base+f.key,"Raw NEXRAD Level II volume scan from "+id+".");}
-        // Level III: collect all configured products for all 24 hours, even if Level II is absent.
+        // Level III is queried independently. Run product listings concurrently so one slow product cannot stall the entire archive.
         const s3=id.slice(1),l3base="https://unidata-nexrad-level3.s3.amazonaws.com/";
-        for(const pr of products){
-          let found=[];
-          for(let h=targetHour;h<=targetHour;h++){
-            const prefix=s3+"_"+pr+"_"+start.getUTCFullYear()+"_"+pad(start.getUTCMonth()+1)+"_"+pad(start.getUTCDate())+"_"+pad(h);
-            try{found.push(...await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level III "+id+" "+pr+" "+pad(h)+"Z: "+e.message);}
-          }
-          if(!found.length){manifest.missing.push("Level III "+id+" "+pr+": no files listed for selected date.");continue;}
-          for(const f of found){const n=f.key.split("/").pop();await save("radar/level3/"+id+"/"+n,l3base+f.key,"Raw NEXRAD Level III "+pr+" product from "+id+".");}
+        say("Level III "+id+": checking "+products.length+" product types independently...");
+        const l3Results=await Promise.all(products.map(async pr=>{
+          const prefix=s3+"_"+pr+"_"+start.getUTCFullYear()+"_"+pad(start.getUTCMonth()+1)+"_"+pad(start.getUTCDate())+"_"+pad(targetHour);
+          try{return {pr,files:await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix)});}
+          catch(e){manifest.missing.push("Level III "+id+" "+pr+" "+pad(targetHour)+"Z: "+e.message);return {pr,files:[]};}
+        }));
+        for(const result of l3Results){
+          if(!result.files.length){manifest.missing.push("Level III "+id+" "+result.pr+": no files listed for selected hour.");continue;}
+          say("Level III "+id+" "+result.pr+": "+result.files.length+" file(s).");
+          for(const f of result.files){const n=f.key.split("/").pop();await save("radar/level3/"+id+"/"+n,l3base+f.key,"Raw NEXRAD Level III "+result.pr+" product from "+id+".");}
         }
         say("Radar station "+id+" complete: L2 scans "+l2.length+"; L3 queried independently.");
       }
