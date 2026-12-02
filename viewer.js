@@ -19,7 +19,42 @@ const REF = ramp([[5,[70,100,130]],[15,[40,160,220]],[20,[0,200,60]],[35,[0,110,
 const VEL = ramp([[-50,[0,255,255]],[-30,[0,90,255]],[-15,[0,200,0]],[-1,[90,130,90]],[1,[140,100,100]],[15,[230,0,0]],[30,[255,120,0]],[50,[255,255,0]]]);
 const GEN = ramp([[0,[40,20,90]],[.25,[40,90,160]],[.5,[30,170,120]],[.75,[180,210,50]],[1,[255,240,80]]]);
 const GRAY = ramp([[0,[0,0,0]],[1,[255,255,255]]]);
+/* GRLevelX-style .pal files (loaded by the user, kept in this browser only) */
+function parsePal(text) {
+  const stops = []; let scale = null, units = "";
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.replace(/;.*/, "").match(/^\s*(\w+)\s*:\s*(.*)$/); if (!m) continue;
+    const key = m[1].toLowerCase(), n = m[2].trim().split(/[\s,]+/).map(Number);
+    if (key === "units") units = m[2].trim().toUpperCase();
+    else if (key === "scale") scale = n[0];
+    else if (/^(solid)?color4?$/.test(key)) {
+      const w = key.endsWith("4") ? 4 : 3, rgba = i => n.length >= i + w ? [n[i], n[i+1], n[i+2], w === 4 ? n[i+3] : 255] : null;
+      if (rgba(1)) stops.push({v:n[0], a:rgba(1), b:key.startsWith("solid") ? rgba(1) : rgba(1 + w)});
+    }
+  }
+  if (!stops.length) throw new Error("no Color lines found in this file");
+  stops.sort((x, y) => x.v - y.v);
+  return {stops, scale, units};
+}
+/* data is dBZ or m/s; velocity tables are often written in knots or mph */
+function palColor(pal, kind) {
+  const k = kind !== "vel" ? 1 : pal.scale || (/^(KT|KTS|KNOTS)$/.test(pal.units) ? 1.94384 : pal.units === "MPH" ? 2.23694 : 1);
+  const s = pal.stops;
+  return value => {
+    const v = value * k;
+    if (v < s[0].v) return kind === "ref" ? null : s[0].a;
+    let i = 0; while (i < s.length - 1 && v >= s[i+1].v) i++;
+    const cur = s[i], next = s[i+1];
+    if (!next) return cur.a;
+    const end = cur.b || next.a, t = (v - cur.v) / ((next.v - cur.v) || 1);
+    return cur.a.map((c, j) => c + (end[j] - c) * t);
+  };
+}
+const pals = {};
+for (const kind of ["ref", "vel"]) try { const t = localStorage.getItem("pal-" + kind); if (t) pals[kind] = parsePal(t); } catch (e) {}
+
 function colorFor(kind, lo, hi) {
+  if (pals[kind]) return palColor(pals[kind], kind);
   if (kind === "ref") return v => v >= 5 ? REF(v) : null;
   if (kind === "vel") return v => VEL(v);
   const base = kind === "vis" || kind === "ir" ? GRAY : GEN;
@@ -56,7 +91,7 @@ function drawField(sample, kind, units) {
   for (let i = 0; i < N * N; i++) {
     if (vals[i] !== vals[i]) continue;
     const rgb = color(vals[i]); if (!rgb) continue;
-    img.data.set([rgb[0], rgb[1], rgb[2], 235], i * 4);
+    img.data.set([rgb[0], rgb[1], rgb[2], rgb[3] ?? 235], i * 4);
   }
   ctx.putImageData(img, 0, 0);
   showImage(c.toDataURL());
@@ -273,6 +308,19 @@ async function load(source) {
   await render();
 }
 
+for (const kind of ["ref", "vel"]) el("pal-" + kind).onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const text = await f.text(); pals[kind] = parsePal(text);
+    try { localStorage.setItem("pal-" + kind, text); } catch (err) {}
+    await render();
+  } catch (err) { note("Color table: " + err.message); }
+  e.target.value = "";
+};
+el("palreset").onclick = () => {
+  for (const kind of ["ref", "vel"]) { delete pals[kind]; try { localStorage.removeItem("pal-" + kind); } catch (err) {} }
+  render();
+};
 el("vsel").onchange = render;
 el("vvar").onchange = render;
 el("vclose").onclick = () => setOpen(false);

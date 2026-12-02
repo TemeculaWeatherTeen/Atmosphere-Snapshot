@@ -17,8 +17,11 @@
   #vhead select{background:#111;color:#fff;border:1px solid #666;border-radius:6px;padding:8px;font-size:14px;width:100%}
   #vrow{display:flex;gap:6px}
   #vclose{padding:6px 12px}
+  #vpal{display:flex;flex-wrap:wrap;gap:8px;align-items:center;text-shadow:0 0 4px #000}
+  #vpal input{width:105px}
+  #vpal button{padding:4px 10px;font-size:12px}
   #vnote{font-size:12px;text-shadow:0 0 4px #000}
-  #vtext{display:none;position:absolute;left:8px;right:8px;top:90px;bottom:90px;overflow:auto;background:rgba(0,0,0,.92);padding:8px;font-size:12px;white-space:pre-wrap;z-index:2;margin:0}
+  #vtext{display:none;position:absolute;left:8px;right:8px;top:140px;bottom:90px;overflow:auto;background:rgba(0,0,0,.92);padding:8px;font-size:12px;white-space:pre-wrap;z-index:2;margin:0}
   body.split #left{right:50%}
   body.split #right{display:block}
   @media (max-width:700px){body.split #left{right:0;bottom:60%}body.split #right{top:40%;width:100%}}
@@ -41,6 +44,7 @@
   <div id="vhead">
     <div id="vrow"><select id="vsel" aria-label="Product"></select><button id="vclose" aria-label="Close viewer">X</button></div>
     <select id="vvar" aria-label="Variable" style="display:none"></select>
+    <div id="vpal"><label>REF .pal <input type="file" id="pal-ref" accept=".pal,.txt"></label><label>VEL .pal <input type="file" id="pal-vel" accept=".pal,.txt"></label><button id="palreset">Reset colors</button></div>
     <div id="vnote"></div>
   </div>
   <pre id="vtext"></pre>
