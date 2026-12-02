@@ -75,6 +75,7 @@ function colorFor(kind, lo, hi) {
 
 /* ---------- drawing ---------- */
 function clearLayers() {
+  if (!map2 || !map2.isStyleLoaded()) return;
   for (const id of ["data", "data-fill", "data-line", "data-pt"]) if (map2.getLayer(id)) map2.removeLayer(id);
   if (map2.getSource("data")) map2.removeSource("data");
 }
@@ -272,7 +273,17 @@ async function buildItems() {
       if (station) for (const [mo, label] of [["REF","REF"],["VEL","VEL"],["SW ","SPECTRUM WIDTH"],["ZDR","ZDR"],["RHO","CC"],["PHI","PHI"]]) add("Radar (Level 2)", m[1] + " - " + label + " (L2)", renderL2, {path, station, moment:mo});
     } else if (/^mrms\/.*grib2\.gz$/.test(path)) add("MRMS", "MRMS - COMPOSITE REF", renderGrib, {path, index:0, field:"MRMS"});
     else if ((m = path.match(/^models\/(\w+)\/.*_(\w+)\.grib2$/))) {
-      const list = (await zip.file(path + ".fields.txt").async("string")).trim().split("\n");
+      const fieldsFile = zip.file(path + ".fields.txt");
+      if (!fieldsFile) {
+        add(m[1].toUpperCase() + " model", m[1].toUpperCase() + " - " + m[2] + " (field index missing)", async () => showText("The GRIB2 file exists, but its companion field index is missing: " + path + ".fields.txt"));
+        continue;
+      }
+      const fieldsText = (await fieldsFile.async("string")).trim();
+      if (!fieldsText) {
+        add(m[1].toUpperCase() + " model", m[1].toUpperCase() + " - " + m[2] + " (empty field index)", async () => showText("The companion field index is empty for: " + path));
+        continue;
+      }
+      const list = fieldsText.split("\n");
       list.forEach((d, index) => add(m[1].toUpperCase() + " model", m[1].toUpperCase() + " - " + d.split(":").slice(0, 2).join(" ") + " (" + m[2] + ")", renderGrib, {path, index, field:d}));
     } else if ((m = path.match(/^satellite\/(GOES-\w+)_(\w+)\.png$/))) {
       add("Satellite images", m[1].replace("-", " ").toUpperCase() + " - " + m[2].toUpperCase(), async () => showImage(URL.createObjectURL(await zip.file(path).async("blob"))), {path});
@@ -313,18 +324,58 @@ function setOpen(open) {
   if (map2) map2.resize();
 }
 
-async function load(source) {
-  zip = source;
-  manifest = JSON.parse(await zip.file("manifest.json").async("string"));
-  setOpen(true);
+let mapReadyPromise = null;
+async function ensureMapReady() {
   if (!map2) {
     map2 = new maplibregl.Map({container:"map2", style:"https://api.maptiler.com/maps/dataviz-dark/style.json?key=" + MT_KEY, center:[-97.5,38.5], zoom:4, dragRotate:false});
-    await new Promise(r => map2.once("load", r));
+    mapReadyPromise = new Promise((resolve, reject) => {
+      const onLoad = () => { map2.off("error", onError); resolve(); };
+      const onError = e => {
+        if (!map2.isStyleLoaded() && e && e.error) {
+          map2.off("load", onLoad);
+          reject(e.error);
+        }
+      };
+      map2.once("load", onLoad);
+      map2.on("error", onError);
+    }).catch(error => {
+      try { map2.remove(); } catch (e) {}
+      map2 = null; mapReadyPromise = null;
+      throw new Error("Map style failed to load: " + error.message);
+    });
   }
+  if (mapReadyPromise) await mapReadyPromise;
+  if (!map2.isStyleLoaded()) {
+    await new Promise(resolve => {
+      const check = () => {
+        if (map2 && map2.isStyleLoaded()) {
+          map2.off("style.load", check);
+          map2.off("load", check);
+          resolve();
+        }
+      };
+      map2.on("style.load", check);
+      map2.on("load", check);
+      check();
+    });
+  }
+}
+async function load(source) {
+  zip = source;
+  const manifestFile = zip.file("manifest.json");
+  if (!manifestFile) throw new Error("This ZIP has no manifest.json; it is not an Atmosphere Snapshot archive.");
+  manifest = JSON.parse(await manifestFile.async("string"));
+  if (!manifest.bounds) throw new Error("manifest.json is missing map bounds.");
+  setOpen(true);
+  await ensureMapReady();
   map2.resize();
   const b = manifest.bounds;
   map2.fitBounds([[b.west, b.south], [b.east, b.north]], {padding:20, duration:0});
   await buildItems();
+  if (!items.length) {
+    note("ZIP opened, but no supported display products were found. Check manifest.json and the archive file list.");
+    return;
+  }
   await render();
 }
 
@@ -346,7 +397,9 @@ el("vvar").onchange = render;
 el("vclose").onclick = () => setOpen(false);
 el("openzip").onchange = async e => {
   const f = e.target.files[0];
-  if (f) try { await load(await JSZip.loadAsync(f)); } catch (err) { log("Could not open zip: " + err.message); }
+  if (f) try { note("Opening ZIP and waiting for map style..."); await load(await JSZip.loadAsync(f)); }
+  catch (err) { note("ZIP viewer error: " + err.message); log("Could not open zip: " + err.message); }
+  finally { e.target.value = ""; }
 };
 window.Viewer = {load};
 })();
