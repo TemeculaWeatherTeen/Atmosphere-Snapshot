@@ -32,16 +32,16 @@
     try{
       const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
-      zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected UTC date; includes available warning and discussion text products.";
+      zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected ±3-hour UTC window; includes available warning and discussion text products.";
     }catch(e){fail("IEM warning/text archive",e);}
     // SPC mesoscale discussions: retrieve MCD products for the selected date; retain full text and an index.
     try{
-      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&sdate="+windowStart+"&edate="+windowEnd&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("mesoscale_discussions/"+date+"_MCD_archive.txt",t);
       const ids=[...t.matchAll(/Mesoscale Discussion\s*#?\s*(\d+)/gi)].map(x=>x[1]);
       zip.file("mesoscale_discussions/index.json",JSON.stringify({date_utc:date,discussion_numbers:[...new Set(ids)],source:"Iowa Environmental Mesonet AFOS archive",text_file:date+"_MCD_archive.txt"},null,2));
-      manifest.files["mesoscale_discussions/"+date+"_MCD_archive.txt"]="All MCD text returned by IEM AFOS for the selected UTC date.";
+      manifest.files["mesoscale_discussions/"+date+"_MCD_archive.txt"]="All MCD text returned by IEM AFOS for the selected ±3-hour UTC window.";
       manifest.files["mesoscale_discussions/index.json"]="MCD number index extracted from the archived discussion text.";
     }catch(e){fail("SPC MCD archive",e);}
     // WPC coded surface frontal positions (CODSUS): archive both standard and high-resolution bulletins independently.
@@ -49,7 +49,7 @@
     const frontProducts=[{header:"ASUS01",label:"standard"},{header:"ASUS02",label:"high_resolution"}];
     for(const fp of frontProducts){
       try{
-        const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
+        const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+windowStart+"&edate="+windowEnd&limit=9999&fmt=text";
         const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
         const path="surface_analysis/CODSUS_"+fp.label+"_"+date+".txt";
         if(!t.trim()){manifest.missing.push("WPC CODSUS "+fp.header+": no coded surface-front bulletins returned for selected date.");continue;}
@@ -77,7 +77,7 @@
         // Level II archive: enumerate each hour's station prefix; this source is independent of L3.
         const id=s.id,level2Base="https://unidata-nexrad-level2.s3.amazonaws.com/";
         let l2=[];
-        for(let h=0;h<24;h++){
+        for(let h=targetHour;h<=targetHour;h++){
           const prefix=date.replaceAll("-","/")+"/"+id+"/"+id+date.replaceAll("-","")+"_"+pad(h);
           try{l2.push(...await xml(level2Base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level II "+id+" "+pad(h)+"Z: "+e.message);}
         }
@@ -87,7 +87,7 @@
         const s3=id.slice(1),l3base="https://unidata-nexrad-level3.s3.amazonaws.com/";
         for(const pr of products){
           let found=[];
-          for(let h=0;h<24;h++){
+          for(let h=targetHour;h<=targetHour;h++){
             const prefix=s3+"_"+pr+"_"+start.getUTCFullYear()+"_"+pad(start.getUTCMonth()+1)+"_"+pad(start.getUTCDate())+"_"+pad(h);
             try{found.push(...await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level III "+id+" "+pr+" "+pad(h)+"Z: "+e.message);}
           }
@@ -100,7 +100,7 @@
     }catch(e){fail("NEXRAD historical archive",e);}
     manifest.source_notes={surface_fronts:"WPC CODSUS coded surface frontal position bulletins archived separately at standard ASUS01 and high-resolution ASUS02 resolution when available. The bulletins describe analyzed fronts and may also include troughs and pressure centers.",level2:"Archived independently from the Unidata NEXRAD Level II S3 archive.",level3:"Archived independently from the Unidata NEXRAD Level III S3 archive; not used as a fallback for Level II.",lightning:"GOES GLM measures optical lightning groups, events, and flashes; it is not a ground-based individual stroke network.",coverage:"A missing listing is not proof that the phenomenon did not occur. Historical provider coverage and retention vary."};
     zip.file("manifest.json",JSON.stringify(manifest,null,2));
-    zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nUTC date: "+date+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\nSurface fronts are preserved as raw WPC CODSUS text bulletins at both standard and high resolution when available.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
+    zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nSelected local time: "+localLabel+"\nSelected UTC time: "+target.toISOString()+"\nArchive window UTC: "+windowStart+" to "+windowEnd+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\nSurface fronts are preserved as raw WPC CODSUS text bulletins at both standard and high resolution when available.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
     say("Building ZIP...");
     const blob=await zip.generateAsync({type:"blob",compression:"DEFLATE"});
     const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="atmosphere_history_"+target.toISOString().replace(/[:.]/g,"-")+".zip";a.click();
