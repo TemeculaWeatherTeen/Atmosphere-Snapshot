@@ -32,6 +32,8 @@
 
 <script>
 const MT_KEY = "HOuBQ5o0qGYV9cvjYx4w";
+/* Paste your Cloudflare Worker address here, e.g. "https://name.account.workers.dev" */
+const PROXY = "";
 const RADAR_RANGE_KM = 230;
 const L3_PRODUCTS = ["N0B","N0G","N0S","NCR","NET","DVL","NST","NHI","NTV"];
 const $ = id => document.getElementById(id);
@@ -81,8 +83,17 @@ map.on("move", updateDims); window.addEventListener("resize", updateDims); updat
 /* ---------- Helpers ---------- */
 const log = m => { const l = $("log"); l.style.display = "block"; l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
 const pad = n => String(n).padStart(2, "0");
-async function getJSON(url) { const r = await fetch(url, {headers:{Accept:"application/json"}}); if (!r.ok) throw new Error(r.status + " " + url); return r.json(); }
-async function getText(url) { const r = await fetch(url); if (!r.ok) throw new Error(r.status + " " + url); return r.text(); }
+/* Direct first; use the proxy only if the browser blocks or cannot complete the request */
+async function xfetch(url, opts) {
+  try { return await fetch(url, opts); }
+  catch (e) {
+    if (!PROXY) throw e;
+    log("Using proxy for " + new URL(url).hostname);
+    return fetch(PROXY + "/?url=" + encodeURIComponent(url), opts);
+  }
+}
+async function getJSON(url) { const r = await xfetch(url, {headers:{Accept:"application/json"}}); if (!r.ok) throw new Error(r.status + " " + url); return r.json(); }
+async function getText(url) { const r = await xfetch(url); if (!r.ok) throw new Error(r.status + " " + url); return r.text(); }
 function hav(la1, lo1, la2, lo2) {
   const R = 6371, d = Math.PI/180, a = Math.sin((la2-la1)*d/2)**2 + Math.cos(la1*d)*Math.cos(la2*d)*Math.sin((lo2-lo1)*d/2)**2;
   return 2*R*Math.asin(Math.sqrt(a));
@@ -151,7 +162,7 @@ function clipFeature(f, b) { const g = clipGeom(f.geometry, b); return g ? {...f
 /* ---------- Satellite, terrain, cropped radar image ---------- */
 const MR = 6378137, mx = lon => lon*Math.PI/180*MR, my = lat => Math.log(Math.tan(Math.PI/4 + lat*Math.PI/360))*MR;
 async function wmsImage(url) {
-  const r = await fetch(url); if (!r.ok) throw new Error(r.status);
+  const r = await xfetch(url); if (!r.ok) throw new Error(r.status);
   const bl = await r.blob(); if (!bl.type.startsWith("image")) throw new Error("no image returned"); return bl;
 }
 async function isBlank(blob) {
@@ -311,7 +322,7 @@ async function snapshot() {
             const k = await latestKey("unidata-nexrad-level2", t => dt(t) + "/" + s.id + "/" + s.id + t.getUTCFullYear() + pad(t.getUTCMonth()+1) + pad(t.getUTCDate()) + "_" + pad(t.getUTCHours()), 3);
             if (!k) throw new Error("no recent file");
             log("L2 " + s.id + " " + (k.size/1e6).toFixed(1) + " MB");
-            const r = await fetch("https://unidata-nexrad-level2.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
+            const r = await xfetch("https://unidata-nexrad-level2.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
             const p = "radar/level2/" + s.id + "/" + k.key.split("/").pop(); zip.file(p, await r.arrayBuffer());
             manifest.files[p] = "Level 2 volume scan (all moments: reflectivity, velocity, spectrum width, dual-pol) from " + s.id + ".";
           } catch (e) { fail("L2 " + s.id, e); }
@@ -322,7 +333,7 @@ async function snapshot() {
             try {
               const k = await latestKey("unidata-nexrad-level3", t => s3 + "_" + pr + "_" + t.getUTCFullYear() + "_" + pad(t.getUTCMonth()+1) + "_" + pad(t.getUTCDate()) + "_" + pad(t.getUTCHours()), 2);
               if (!k) return;
-              const r = await fetch("https://unidata-nexrad-level3.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
+              const r = await xfetch("https://unidata-nexrad-level3.s3.amazonaws.com/" + k.key); if (!r.ok) throw new Error(r.status);
               const p = "radar/level3/" + s.id + "/" + k.key; zip.file(p, await r.arrayBuffer());
               manifest.files[p] = "Level 3 product " + pr + " from " + s.id + ".";
             } catch (e) { fail("L3 " + s.id + " " + pr, e); }
