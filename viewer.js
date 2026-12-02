@@ -283,7 +283,7 @@ async function buildItems() {
     } else if (path === "radar/composite_reflectivity_cropped.png") add("Radar mosaic", "NATIONAL MOSAIC - COMPOSITE REF", async () => showImage(URL.createObjectURL(await zip.file(path).async("blob"))), {path});
     else if (path === "terrain/elevation_float32.bin") add("Terrain", "TERRAIN - ELEVATION", renderTerrain, {path});
     else if (path.endsWith(".geojson")) add(path.startsWith("spc") ? "SPC outlooks" : "Warnings", path.split("/").pop().replace(".geojson", "").toUpperCase(), async () => drawGeoJSON(JSON.parse(await zip.file(path).async("string"))), {path});
-    else if (/^(spc|warnings|atmosphere)\/.*\.(txt|json)$/.test(path)) add("Text and data", path, async () => showText(await zip.file(path).async("string")), {path});
+    else if (/^(spc|warnings|atmosphere|surface_analysis)\/.*\.(txt|json)$/.test(path)) add("Text and data", path, async () => showText(await zip.file(path).async("string")), {path});
   }
   if (glm.length) add("Satellite NetCDF", "GOES - LIGHTNING FLASHES (GLM)", renderGlm, {paths:glm});
   items.sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
