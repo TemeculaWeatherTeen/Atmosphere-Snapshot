@@ -15,8 +15,17 @@ const ramp = stops => v => {
   }
   return stops[stops.length - 1][1];
 };
-const REF = ramp([[5,[70,100,130]],[15,[40,160,220]],[20,[0,200,60]],[35,[0,110,0]],[40,[250,240,0]],[45,[240,160,0]],[50,[230,0,0]],[60,[170,0,0]],[65,[240,0,240]],[75,[255,255,255]]]);
-const VEL = ramp([[-50,[0,255,255]],[-30,[0,90,255]],[-15,[0,200,0]],[-1,[90,130,90]],[1,[140,100,100]],[15,[230,0,0]],[30,[255,120,0]],[50,[255,255,0]]]);
+/* NWS radar colours, values as in openradar/cmweather (MIT): NWSRef, NWSVel, NWS_SPW, NWS_CC */
+const NWS_REF = [[0,236,236],[1,160,246],[0,0,246],[0,255,0],[0,200,0],[0,144,0],[255,255,0],[231,192,0],[255,144,0],[255,0,0],[214,0,0],[192,0,0],[255,0,255],[153,85,201],[255,255,255]];
+const REF = v => NWS_REF[Math.max(0, Math.min(14, Math.floor(v / 5) - 1))]; /* 5 dBZ steps from 5 to 75+ */
+const NWS_VEL = [[0,255,0],[0,232,0],[0,200,0],[0,176,0],[0,144,0],[0,112,0],[119,151,119],[151,119,119],[128,0,0],[160,0,0],[184,0,0],[216,0,0],[238,0,0],[255,0,0]];
+const VEL_KT = [-64,-50,-36,-26,-20,-10,-1,0,10,20,26,36,50,64];
+const RANGE_FOLDED = [144,0,159];
+const velKt = kt => { let i = 0; while (i < 13 && kt >= VEL_KT[i+1]) i++; return NWS_VEL[i]; };
+const VEL = ms => velKt(ms * 1.94384);
+const NWS_SW = [[144,0,159],[118,118,118],[156,156,156],[0,187,0],[255,0,0],[208,112,0],[255,255,0]];
+const SW = ms => NWS_SW[Math.max(0, Math.min(6, Math.floor(ms / 10 * 7)))];
+const CC = ramp([[.2,[140,140,140]],[.57,[140,140,190]],[.81,[10,10,255]],[1.05,[140,0,0]]]);
 const GEN = ramp([[0,[40,20,90]],[.25,[40,90,160]],[.5,[30,170,120]],[.75,[180,210,50]],[1,[255,240,80]]]);
 const GRAY = ramp([[0,[0,0,0]],[1,[255,255,255]]]);
 /* GRLevelX-style .pal files (loaded by the user, kept in this browser only) */
@@ -54,9 +63,12 @@ const pals = {};
 for (const kind of ["ref", "vel"]) try { const t = localStorage.getItem("pal-" + kind); if (t) pals[kind] = parsePal(t); } catch (e) {}
 
 function colorFor(kind, lo, hi) {
+  if (kind === "velkt") { const user = pals.vel && palColor(pals.vel, "vel"); return v => v === 999 ? RANGE_FOLDED : user ? user(v / 1.94384) : velKt(v); }
   if (pals[kind]) return palColor(pals[kind], kind);
   if (kind === "ref") return v => v >= 5 ? REF(v) : null;
   if (kind === "vel") return v => VEL(v);
+  if (kind === "sw") return v => SW(v);
+  if (kind === "cc") return v => CC(v);
   const base = kind === "vis" || kind === "ir" ? GRAY : GEN;
   return v => { let t = (v - lo) / ((hi - lo) || 1); if (kind === "vis") t = Math.sqrt(Math.max(0, t)); if (kind === "ir") t = 1 - t; return base(t); };
 }
@@ -131,13 +143,21 @@ async function renderL3(item) {
   const value = digital ? c => c < 2 ? NaN : p.thr[0] / 10 + (c - 2) * p.thr[1] / 10 : c => c ? c : NaN;
   const kind = digital ? (isRef ? "ref" : "vel") : "gen";
   const units = digital ? (isRef ? "dBZ" : "m/s") : "(raw data level, not physical units)";
+  if (p.levels === 16 && (isRef || isVel)) {
+    /* high bit = special code (3 = range folded), 0x0100 = negative; low byte = value */
+    const table = p.thr.map(t => { const u = t & 0xFFFF; if (u & 0x8000) return (u & 255) === 3 ? 999 : NaN; return (u & 0x0100 ? -1 : 1) * (u & 255); });
+    return drawL3(p, c => table[c], isRef ? "ref" : "velkt", isRef ? "dBZ" : "kt (999 = range folded)");
+  }
+  drawL3(p, value, kind, units);
+}
+function drawL3(p, value, kind, units) {
   if (p.raster) {
     const n = p.raster.length, cell = 460 / n;
     return drawField((lon, lat) => {
       const q = polar(p.lat, p.lon, lon, lat), i = Math.floor((230 - q.y) / cell), j = Math.floor((q.x + 230) / cell);
       const v = p.raster[i] && p.raster[i][j];
-      return v ? v : NaN;
-    }, "gen", units);
+      return v === undefined || (!v && kind === "gen") ? NaN : value(v);
+    }, kind, units);
   }
   const gate = {153:.25, 154:.25}[p.code] || 1, table = azLookup(p.radials, r => r.width);
   drawField((lon, lat) => {
@@ -154,7 +174,7 @@ async function renderL2(item) {
     if (!r) return NaN;
     const k = Math.round((q.r - r.first) / r.gate);
     return k >= 0 && k < r.vals.length ? r.vals[k] : NaN;
-  }, {REF:"ref", VEL:"vel"}[item.moment.trim()] || "gen", {REF:"dBZ", VEL:"m/s", SW:"m/s", ZDR:"dB"}[item.moment.trim()] || "");
+  }, {REF:"ref", VEL:"vel", SW:"sw", RHO:"cc"}[item.moment.trim()] || "gen", {REF:"dBZ", VEL:"m/s", SW:"m/s", ZDR:"dB"}[item.moment.trim()] || "");
 }
 
 async function renderGrib(item) {
