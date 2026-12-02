@@ -116,13 +116,29 @@ map.on("move", updateDims); window.addEventListener("resize", updateDims); updat
 /* ---------- Helpers ---------- */
 const log = m => { const l = $("log"); l.style.display = "block"; l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
 const pad = n => String(n).padStart(2, "0");
-/* Direct first; use the proxy only if the browser blocks or cannot complete the request */
+/* Direct first; bound every request so a stalled provider cannot freeze the snapshot. */
+async function fetchAttempt(url, opts, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const request = {...(opts || {}), signal:controller.signal};
+    return await fetch(url, request);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function xfetch(url, opts) {
-  try { return await fetch(url, opts); }
-  catch (e) {
-    if (!PROXY) throw e;
-    log("Using proxy for " + new URL(url).hostname);
-    return fetch(PROXY + "/?url=" + encodeURIComponent(url), opts);
+  const host = new URL(url).hostname;
+  try {
+    return await fetchAttempt(url, opts, 25000);
+  } catch (e) {
+    if (!PROXY) throw new Error(host + " request timed out or failed: " + e.message);
+    log("Direct request to " + host + " timed out/failed; retrying through proxy...");
+    try {
+      return await fetchAttempt(PROXY + "/?url=" + encodeURIComponent(url), opts, 25000);
+    } catch (proxyError) {
+      throw new Error(host + " direct and proxy requests failed: " + proxyError.message);
+    }
   }
 }
 async function getJSON(url) { const r = await xfetch(url, {headers:{Accept:"application/json"}}); if (!r.ok) throw new Error(r.status + " " + url); return r.json(); }
@@ -472,7 +488,7 @@ async function snapshot() {
 
   /* Atmosphere grid (Open-Meteo) */
   try {
-    log("Atmosphere grid...");
+    log("Atmosphere grid: requesting 25 grid points and upper-air fields...");
     const N = 5, lats = [], lons = [];
     for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
       lats.push((b.south + (b.north-b.south)*i/(N-1)).toFixed(4));
@@ -486,6 +502,7 @@ async function snapshot() {
     try { data = await getJSON(base + sfc.concat(plev).join(",")); }
     catch (e) { log("Retrying with surface variables only"); data = await getJSON(base + sfc.join(",")); }
     zip.file("atmosphere/open-meteo_grid.json", JSON.stringify(data, null, 1));
+    log("Atmosphere grid saved.");
     manifest.files["atmosphere/open-meteo_grid.json"] = "5x5 grid of model data over the box (surface, CAPE, CIN, lifted index, freezing level, and temp/RH/wind/height at 1000-200 hPa). Units: C, %, m/s, degrees, J/kg, m, hPa.";
   } catch (e) { fail("atmosphere", e); }
 
