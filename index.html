@@ -115,31 +115,37 @@ map.on("move", updateDims); window.addEventListener("resize", updateDims); updat
 
 /* ---------- Helpers ---------- */
 const log = m => { const l = $("log"); l.style.display = "block"; l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
-const pad = n => String(n).padStart(2, "0");
-/* Direct first; bound every request so a stalled provider cannot freeze the snapshot. */
-async function fetchAttempt(url, opts, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const request = {...(opts || {}), signal:controller.signal};
-    return await fetch(url, request);
-  } finally {
-    clearTimeout(timer);
-  }
+let snapshotProgress = 0;
+function setProgress(percent, label) {
+  snapshotProgress = Math.max(snapshotProgress, Math.min(100, Math.round(percent)));
+  const l = $("log"); l.style.display = "block";
+  let p = $("snapshot-progress");
+  if (!p) { p = document.createElement("progress"); p.id = "snapshot-progress"; p.max = 100; p.value = 0; p.style.cssText = "display:block;width:100%;height:14px;margin:8px 0"; l.parentNode.insertBefore(p, l); }
+  p.value = snapshotProgress;
+  let t = $("snapshot-progress-label");
+  if (!t) { t = document.createElement("div"); t.id = "snapshot-progress-label"; l.parentNode.insertBefore(t, l); }
+  t.textContent = snapshotProgress + "% — " + label;
 }
+const pad = n => String(n).padStart(2, "0");
+/* Requests are never aborted for elapsed time. Retry transient failures, then report a final error. */
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function xfetch(url, opts) {
   const host = new URL(url).hostname;
-  try {
-    return await fetchAttempt(url, opts, 25000);
-  } catch (e) {
-    if (!PROXY) throw new Error(host + " request timed out or failed: " + e.message);
-    log("Direct request to " + host + " timed out/failed; retrying through proxy...");
+  const attempts = PROXY ? 4 : 3;
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const target = (PROXY && attempt % 2 === 0) ? PROXY + "/?url=" + encodeURIComponent(url) : url;
     try {
-      return await fetchAttempt(PROXY + "/?url=" + encodeURIComponent(url), opts, 25000);
-    } catch (proxyError) {
-      throw new Error(host + " direct and proxy requests failed: " + proxyError.message);
+      const response = await fetch(target, opts || {});
+      if (response.ok) return response;
+      lastError = new Error("HTTP " + response.status + " from " + host);
+    } catch (e) { lastError = e; }
+    if (attempt < attempts) {
+      log(host + " request failed (" + lastError.message + "); retry " + (attempt + 1) + "/" + attempts + "...");
+      await sleep(Math.min(2000 * attempt, 8000));
     }
   }
+  throw new Error(host + " failed after " + attempts + " attempts: " + (lastError ? lastError.message : "unknown error"));
 }
 async function getJSON(url) { const r = await xfetch(url, {headers:{Accept:"application/json"}}); if (!r.ok) throw new Error(r.status + " " + url); return r.json(); }
 async function getText(url) { const r = await xfetch(url); if (!r.ok) throw new Error(r.status + " " + url); return r.text(); }
@@ -480,7 +486,7 @@ async function diagnose() {
 
 /* ---------- Snapshot ---------- */
 async function snapshot() {
-  const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
+  const btn = $("snap"); btn.disabled = true; $("log").textContent = ""; snapshotProgress = 0; setProgress(1, "Starting snapshot");
   const b = getBounds(), center = {lat:(b.north+b.south)/2, lon:(b.east+b.west)/2};
   const t0 = new Date(), zip = new JSZip(), manifest = {created_utc:t0.toISOString(), bounds:b, center, size_km:kmSpan(b), files:{}, errors:[]};
   const fail = (what, e) => { manifest.errors.push(what + ": " + e.message); log("FAILED " + what + " (" + e.message + ")"); };
@@ -488,6 +494,7 @@ async function snapshot() {
 
   /* Atmosphere grid (Open-Meteo) */
   try {
+    setProgress(5, "Collecting atmosphere grid");
     log("Atmosphere grid: requesting 25 grid points and upper-air fields...");
     const N = 5, lats = [], lons = [];
     for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
@@ -503,10 +510,12 @@ async function snapshot() {
     catch (e) { log("Retrying with surface variables only"); data = await getJSON(base + sfc.join(",")); }
     zip.file("atmosphere/open-meteo_grid.json", JSON.stringify(data, null, 1));
     log("Atmosphere grid saved.");
+    setProgress(15, "Atmosphere grid complete");
     manifest.files["atmosphere/open-meteo_grid.json"] = "5x5 grid of model data over the box (surface, CAPE, CIN, lifted index, freezing level, and temp/RH/wind/height at 1000-200 hPa). Units: C, %, m/s, degrees, J/kg, m, hPa.";
   } catch (e) { fail("atmosphere", e); }
 
   /* Warnings */
+  setProgress(18, "Collecting active warnings");
   try {
     log("Active warnings...");
     const all = await getJSON("https://api.weather.gov/alerts/active?status=actual");
@@ -521,9 +530,11 @@ async function snapshot() {
     manifest.files["warnings/alerts.geojson"] = "Active NWS alerts for the box, polygons cut to the box (null geometry = zone-based alert, no shape to cut).";
     manifest.files["warnings/alerts_summary.txt"] = "Human-readable alert descriptions and instructions.";
     log(feats.length + " alerts");
+    setProgress(28, "Warnings complete");
   } catch (e) { fail("warnings", e); }
 
   /* SPC outlooks */
+  setProgress(32, "Collecting SPC outlooks and discussions");
   try {
     log("SPC outlooks...");
     const names = ["day1otlk_cat","day1otlk_torn","day1otlk_hail","day1otlk_wind","day2otlk_cat","day2otlk_torn","day2otlk_hail","day2otlk_wind","day3otlk_cat","day3otlk_prob"];
@@ -544,19 +555,26 @@ async function snapshot() {
     }
   } catch (e) { fail("spc", e); }
 
+  setProgress(48, "SPC products complete");
+
   /* Latest WPC analyzed surface fronts (independent of History mode) */
   try { await surfaceFrontSnapshot(zip, manifest, fail); } catch (e) { fail("live surface fronts", e); }
+  setProgress(55, "Surface analysis complete");
 
   /* Satellite, terrain, cropped radar image */
   try { await extras(b, center, zip, manifest, fail); }
   catch (e) { fail("imagery/terrain", e); }
+  setProgress(68, "Satellite, terrain, and radar imagery complete");
 
   if ($("mrms").checked) await mrmsSnapshot(t0, zip, manifest, fail);
+  setProgress(73, "MRMS collection complete");
 
   /* Models */
   for (const id of ["hrrr","rrfs"]) if ($(id).checked) await modelSnapshot(id, t0, zip, manifest, fail);
+  setProgress(80, "Model collection complete");
 
   if ($("goes").checked) await goesSnapshot(center, t0, zip, manifest, fail);
+  setProgress(84, "Satellite collection complete");
 
   /* Radar */
   if ($("l2").checked || $("l3").checked) {
@@ -600,6 +618,8 @@ async function snapshot() {
     } catch (e) { fail("radar", e); }
   }
 
+  setProgress(90, "All selected data sources processed");
+
   let diag = "";
   if (manifest.errors.length) {
     log("Testing connections...");
@@ -611,9 +631,10 @@ async function snapshot() {
   zip.file("manifest.json", JSON.stringify(manifest, null, 1));
   zip.file("README.txt", "ATMOSPHERE SNAPSHOT\nCreated (UTC): " + manifest.created_utc + "\nBox: N" + b.north.toFixed(3) + " S" + b.south.toFixed(3) + " W" + b.west.toFixed(3) + " E" + b.east.toFixed(3) + "\n\nFILES\n" + Object.entries(manifest.files).map(([k, v]) => k + "\n   " + v).join("\n") + "\n\nL3 product codes: N0B base reflectivity, N0G base velocity, N0S storm-relative velocity, NCR composite reflectivity, NET echo tops, DVL VIL, NST storm tracking, NHI hail index, NTV tornado vortex signature.\nL2/L3 files are raw NEXRAD formats (open with Py-ART, MetPy, GR2Analyst, etc.).\n\nERRORS\n" + (manifest.errors.join("\n") || "none") + "\n" + diag);
   log("Zipping...");
-  const blob = await zip.generateAsync({type:"blob", compression:"DEFLATE"}, m => { if (Math.round(m.percent) % 20 === 0) log("zip " + Math.round(m.percent) + "%"); });
+  const blob = await zip.generateAsync({type:"blob", compression:"DEFLATE"}, m => { setProgress(90 + m.percent * 0.09, "Building ZIP archive"); });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
   a.download = "atmosphere_" + t0.toISOString().replace(/[:.]/g, "-") + ".zip"; a.click();
+  setProgress(100, "Snapshot complete");
   log("Done (" + (blob.size/1e6).toFixed(1) + " MB), " + manifest.errors.length + " errors");
   btn.disabled = false;
   try { if (!manifest.errors.length) $("log").style.display = "none"; await Viewer.load(zip); }
