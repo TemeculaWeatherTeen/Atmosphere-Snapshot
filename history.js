@@ -91,7 +91,7 @@
         say("Level III "+id+": checking "+products.length+" product types independently...");
         const l3Results=await Promise.all(products.map(async pr=>{
           const prefix=s3+"_"+pr+"_"+start.getUTCFullYear()+"_"+pad(start.getUTCMonth()+1)+"_"+pad(start.getUTCDate())+"_"+pad(targetHour);
-          try{return {pr,files:await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix)});}
+          try{return {pr,files:await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix))};}
           catch(e){manifest.missing.push("Level III "+id+" "+pr+" "+pad(targetHour)+"Z: "+e.message);return {pr,files:[]};}
         }));
         for(const result of l3Results){
