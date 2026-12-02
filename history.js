@@ -1,0 +1,97 @@
+/* Historical event archive: Level II and Level III are collected independently. */
+"use strict";
+(() => {
+  const $ = id => document.getElementById(id);
+  const pad = n => String(n).padStart(2,"0");
+  const ymd = d => d.getUTCFullYear()+pad(d.getUTCMonth()+1)+pad(d.getUTCDate());
+  const doy = d => String(Math.floor((Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate())-Date.UTC(d.getUTCFullYear(),0,1))/86400000)+1).padStart(3,"0");
+  const products = ["N0B","N0G","N0S","N0C","N0H","N0X","NCR","NET","DVL","NST","NHI","NTV"];
+  const stationsUrl = "https://api.weather.gov/radar/stations?stationType=WSR-88D";
+  async function json(url){const r=await fetch(url,{headers:{Accept:"application/geo+json,application/json"}});if(!r.ok)throw Error("HTTP "+r.status+" "+url);return r.json();}
+  async function xml(url){const r=await fetch(url);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text(),d=new DOMParser().parseFromString(t,"text/xml");return [...d.getElementsByTagName("Contents")].map(x=>({key:x.getElementsByTagName("Key")[0]?.textContent,size:+(x.getElementsByTagName("Size")[0]?.textContent||0)})).filter(x=>x.key&&x.size);}
+  async function download(url){const r=await fetch(url);if(!r.ok)throw Error("HTTP "+r.status);return r.arrayBuffer();}
+  const say = s => { const l=$("log");l.style.display="block";l.textContent+=s+"\n";l.scrollTop=l.scrollHeight; };
+  const inside=(lat,lon,cLat,cLon,km)=>{const a=Math.sin((lat-cLat)*Math.PI/360)**2+Math.cos(lat*Math.PI/180)*Math.cos(cLat*Math.PI/180)*Math.sin((lon-cLon)*Math.PI/360)**2;return 12742*Math.asin(Math.sqrt(a))<=km;};
+  async function run(){
+    const date=$("hist-date").value, lat=+$("hist-lat").value, lon=+$("hist-lon").value, radius=+$("hist-radius").value;
+    if(!date||!Number.isFinite(lat)||!Number.isFinite(lon)||!Number.isFinite(radius)||radius<=0){alert("Enter a valid date, center latitude/longitude, and radius.");return;}
+    const btn=$("history-run");btn.disabled=true;$("log").textContent="";
+    const start=new Date(date+"T00:00:00Z"),zip=new JSZip(),manifest={archive_type:"historical_event",date_utc:date,center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
+    const fail=(source,e)=>{manifest.errors.push(source+": "+e.message);say("FAILED "+source+": "+e.message);};
+    const save=async(path,url,desc)=>{try{const data=await download(url);zip.file(path,data,{compression:"STORE"});manifest.files[path]=desc;return true;}catch(e){fail(path,e);return false;}};
+    say("Historical archive for "+date+" UTC, centered "+lat+","+lon+" ±"+radius+" km.");
+    // NWS warning archive: use IEM's date-indexed NWS text product archive for VTEC products.
+    try{
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&date="+date+"&limit=500&fmt=txt";
+      const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+      zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected UTC date; includes available warning and discussion text products.";
+    }catch(e){fail("IEM warning/text archive",e);}
+    // SPC mesoscale discussions: retrieve MCD products for the selected date; retain full text and an index.
+    try{
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=MCD&date="+date+"&limit=500&fmt=txt";
+      const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
+      zip.file("mesoscale_discussions/"+date+"_MCD_archive.txt",t);
+      const ids=[...t.matchAll(/Mesoscale Discussion\s*#?\s*(\d+)/gi)].map(x=>x[1]);
+      zip.file("mesoscale_discussions/index.json",JSON.stringify({date_utc:date,discussion_numbers:[...new Set(ids)],source:"Iowa Environmental Mesonet AFOS archive",text_file:date+"_MCD_archive.txt"},null,2));
+      manifest.files["mesoscale_discussions/"+date+"_MCD_archive.txt"]="All MCD text returned by IEM AFOS for the selected UTC date.";
+      manifest.files["mesoscale_discussions/index.json"]="MCD number index extracted from the archived discussion text.";
+    }catch(e){fail("SPC MCD archive",e);}
+    // GLM full-day files; GLM is satellite optical groups/events/flashes, not ground-based stroke data.
+    try{
+      const base="https://noaa-goes19.s3.amazonaws.com/GLM-L2-LCFA/"+start.getUTCFullYear()+"/"+doy(start)+"/";
+      let files=[];for(let h=0;h<24;h++){const prefix=base+pad(h)+"/";try{files.push(...await xml(prefix+"?list-type=2"));}catch(e){manifest.missing.push("GLM hour "+pad(h)+": "+e.message);}}
+      say("GLM: "+files.length+" objects listed.");
+      for(let i=0;i<files.length;i++){const f=files[i],name=f.key.split("/").pop();await save("lightning/GLM-L2-LCFA/"+name,"https://noaa-goes19.s3.amazonaws.com/"+f.key,"GOES-19 GLM Level 2 LCFA NetCDF; satellite optical lightning product, full sector.");if((i+1)%50===0)say("GLM "+(i+1)+"/"+files.length);}
+      if(!files.length)manifest.missing.push("No GOES-19 GLM files found/listed for this date (archive coverage may not extend to the date).");
+    }catch(e){fail("GLM historical archive",e);}
+    // NEXRAD: query stations around the event; archive Level II and Level III independently for each station.
+    try{
+      const st=await json(stationsUrl),near=st.features.map(f=>({id:f.properties.id,name:f.properties.name,lon:f.geometry.coordinates[0],lat:f.geometry.coordinates[1]})).filter(s=>inside(s.lat,s.lon,lat,lon,radius)).sort((a,b)=>Math.hypot(a.lat-lat,a.lon-lon)-Math.hypot(b.lat-lat,b.lon-lon));
+      zip.file("radar/stations.json",JSON.stringify(near,null,2));manifest.files["radar/stations.json"]="WSR-88D stations within the requested radius (station coordinates).";
+      say(near.length+" radar stations within "+radius+" km.");
+      for(const s of near){
+        // Level II archive: enumerate each hour's station prefix; this source is independent of L3.
+        const id=s.id,level2Base="https://unidata-nexrad-level2.s3.amazonaws.com/";
+        let l2=[];
+        for(let h=0;h<24;h++){
+          const prefix=date.replaceAll("-","/")+"/"+id+"/"+id+date.replaceAll("-","")+"_"+pad(h);
+          try{l2.push(...await xml(level2Base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level II "+id+" "+pad(h)+"Z: "+e.message);}
+        }
+        if(!l2.length)manifest.missing.push("Level II "+id+": no scans listed for selected date.");
+        for(const f of l2){const n=f.key.split("/").pop();await save("radar/level2/"+id+"/"+n,level2Base+f.key,"Raw NEXRAD Level II volume scan from "+id+".");}
+        // Level III: collect all configured products for all 24 hours, even if Level II is absent.
+        const s3=id.slice(1),l3base="https://unidata-nexrad-level3.s3.amazonaws.com/";
+        for(const pr of products){
+          let found=[];
+          for(let h=0;h<24;h++){
+            const prefix=s3+"_"+pr+"_"+start.getUTCFullYear()+"_"+pad(start.getUTCMonth()+1)+"_"+pad(start.getUTCDate())+"_"+pad(h);
+            try{found.push(...await xml(l3base+"?list-type=2&prefix="+encodeURIComponent(prefix)));}catch(e){manifest.missing.push("Level III "+id+" "+pr+" "+pad(h)+"Z: "+e.message);}
+          }
+          if(!found.length){manifest.missing.push("Level III "+id+" "+pr+": no files listed for selected date.");continue;}
+          for(const f of found){const n=f.key.split("/").pop();await save("radar/level3/"+id+"/"+n,l3base+f.key,"Raw NEXRAD Level III "+pr+" product from "+id+".");}
+        }
+        say("Radar station "+id+" complete: L2 scans "+l2.length+"; L3 queried independently.");
+      }
+      if(!near.length)manifest.missing.push("No WSR-88D station centers were within the requested radius; increase radius to include more distant radars.");
+    }catch(e){fail("NEXRAD historical archive",e);}
+    manifest.source_notes={level2:"Archived independently from the Unidata NEXRAD Level II S3 archive.",level3:"Archived independently from the Unidata NEXRAD Level III S3 archive; not used as a fallback for Level II.",lightning:"GOES GLM measures optical lightning groups, events, and flashes; it is not a ground-based individual stroke network.",coverage:"A missing listing is not proof that the phenomenon did not occur. Historical provider coverage and retention vary."};
+    zip.file("manifest.json",JSON.stringify(manifest,null,2));
+    zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nUTC date: "+date+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
+    say("Building ZIP...");
+    const blob=await zip.generateAsync({type:"blob",compression:"DEFLATE"});
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="atmosphere_history_"+date+".zip";a.click();
+    say("Finished: "+Object.keys(manifest.files).length+" files, "+manifest.missing.length+" missing listings, "+manifest.errors.length+" errors.");
+    btn.disabled=false;
+  }
+  window.addEventListener("DOMContentLoaded",()=>{
+    const bar=$("bar");if(!bar)return;
+    const panel=document.createElement("div");panel.id="history-panel";panel.style.cssText="display:none;position:absolute;z-index:20;left:50%;top:12px;transform:translateX(-50%);background:#111;border:1px solid #888;border-radius:10px;padding:14px;max-width:95vw;color:white;box-shadow:0 4px 24px #000";
+    panel.innerHTML='<b>Historical event archive (UTC)</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:end"><label>Date <input id="hist-date" type="date"></label><label>Center latitude <input id="hist-lat" type="number" step="0.001" value="33.4936" style="width:95px"></label><label>Longitude <input id="hist-lon" type="number" step="0.001" value="-117.1484" style="width:105px"></label><label>Radius km <input id="hist-radius" type="number" min="10" max="500" value="150" style="width:65px"></label><button id="history-run">Archive date</button><button id="history-close">Close</button></div><small style="display:block;margin-top:8px">Level II and Level III are both queried independently. Historical availability depends on each provider.</small>';
+    document.body.appendChild(panel);
+    const b=document.createElement("button");b.id="history-button";b.textContent="History";b.type="button";bar.appendChild(b);
+    b.onclick=()=>{panel.style.display=panel.style.display==="none"?"block":"none";};
+    $("history-close").onclick=()=>panel.style.display="none";
+    $("history-run").onclick=run;
+    const d=new Date();$("hist-date").value=ymd(d).replace(/(\d{4})(\d{2})(\d{2})/,"$1-$2-$3");
+  });
+})();
