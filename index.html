@@ -505,38 +505,44 @@ async function snapshot() {
     const lev = [1000,925,850,700,500,300,250,200], lv = ["temperature","relative_humidity","wind_speed","wind_direction","geopotential_height"];
     const plev = []; lev.forEach(p => lv.forEach(v => plev.push(v + "_" + p + "hPa")));
     const hourly = sfc.concat(plev);
-    const rows = [];
+    const rows = new Array(N);
+    let completedRows = 0;
     async function atmosphereRequest(row, variables, label) {
       const lat = lats.slice(row*N, (row+1)*N), lon = lons.slice(row*N, (row+1)*N);
       const url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat.join(",") + "&longitude=" + lon.join(",") + "&forecast_hours=1&timezone=UTC&wind_speed_unit=ms&hourly=" + variables.join(",");
       let last;
       for (let attempt = 1; attempt <= 3; attempt++) {
-        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 45000);
+        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 30000);
         const target = PROXY && attempt === 2 ? PROXY + "/?url=" + encodeURIComponent(url) : url;
         try {
           const response = await fetch(target, {headers:{Accept:"application/json"}, signal:controller.signal});
           if (!response.ok) throw new Error("HTTP " + response.status);
           return await response.json();
         } catch (e) {
-          last = e.name === "AbortError" ? new Error("request exceeded 45 seconds") : e;
+          last = e.name === "AbortError" ? new Error("request exceeded 30 seconds") : e;
           log("Atmosphere row " + (row+1) + " " + label + " attempt " + attempt + "/3 failed: " + last.message);
           if (attempt < 3) await sleep(1500 * attempt);
         } finally { clearTimeout(timer); }
       }
       throw last || new Error("request failed");
     }
-    for (let row = 0; row < N; row++) {
+    await Promise.all(Array.from({length:N}, async (_, row) => {
       try {
-        rows[row] = await atmosphereRequest(row, hourly, "surface + upper air");
+        try {
+          rows[row] = {row:row+1, data:await atmosphereRequest(row, hourly, "surface + upper air"), upper_air:true};
+        } catch (e) {
+          log("Atmosphere row " + (row+1) + ": retrying surface variables only...");
+          rows[row] = {row:row+1, data:await atmosphereRequest(row, sfc, "surface only"), upper_air:false, upper_air_error:e.message};
+        }
       } catch (e) {
-        log("Atmosphere row " + (row+1) + ": retrying surface variables only...");
-        rows[row] = await atmosphereRequest(row, sfc, "surface only");
-        rows[row]._upper_air_unavailable = true;
-        rows[row]._upper_air_error = e.message;
+        rows[row] = {row:row+1, error:e.message, data:null, upper_air:false};
+        fail("atmosphere grid row " + (row+1), e);
+      } finally {
+        completedRows++;
+        setProgress(5 + (completedRows/N)*10, "Atmosphere grid " + completedRows + "/5 batches complete");
+        log("Atmosphere grid batch " + completedRows + "/5 finished.");
       }
-      setProgress(5 + ((row+1)/N)*10, "Atmosphere grid " + (row+1) + "/5 batches complete");
-      log("Atmosphere grid row " + (row+1) + "/5 saved.");
-    }
+    }));
     const data = {
       latitude: rows.flatMap(r => Array.isArray(r) ? r.map(x => x.latitude) : [r.latitude]),
       longitude: rows.flatMap(r => Array.isArray(r) ? r.map(x => x.longitude) : [r.longitude]),
