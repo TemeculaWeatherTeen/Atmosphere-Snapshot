@@ -13,16 +13,24 @@
   const say = s => { const l=$("log");l.style.display="block";l.textContent+=s+"\n";l.scrollTop=l.scrollHeight; };
   const inside=(lat,lon,cLat,cLon,km)=>{const a=Math.sin((lat-cLat)*Math.PI/360)**2+Math.cos(lat*Math.PI/180)*Math.cos(cLat*Math.PI/180)*Math.sin((lon-cLon)*Math.PI/360)**2;return 12742*Math.asin(Math.sqrt(a))<=km;};
   async function run(){
-    const date=$("hist-date").value, lat=+$("hist-lat").value, lon=+$("hist-lon").value, radius=+$("hist-radius").value;
-    if(!date||!Number.isFinite(lat)||!Number.isFinite(lon)||!Number.isFinite(radius)||radius<=0){alert("Enter a valid date, center latitude/longitude, and radius.");return;}
+    const localDate=$("hist-date").value, hour12=+$("hist-hour").value, minute=+$("hist-minute").value, ampm=$("hist-ampm").value;
+    const lat=+$("hist-lat").value, lon=+$("hist-lon").value, radius=+$("hist-radius").value;
+    if(!localDate||!hour12||!Number.isFinite(minute)||!Number.isFinite(lat)||!Number.isFinite(lon)||!Number.isFinite(radius)||radius<=0){alert("Enter a valid local date, time, center latitude/longitude, and radius.");return;}
+    const [ly,lm,ld]=localDate.split("-").map(Number), hour24=(hour12%12)+(ampm==="PM"?12:0);
+    const target=new Date(ly,lm-1,ld,hour24,minute,0,0);
+    if(Number.isNaN(target.getTime())){alert("Invalid local date and time.");return;}
+    const date=target.toISOString().slice(0,10), start=new Date(date+"T00:00:00Z"), targetHour=target.getUTCHours();
+    const windowStart=new Date(target.getTime()-3*3600000).toISOString().replace(".000","");
+    const windowEnd=new Date(target.getTime()+3*3600000).toISOString().replace(".000","");
+    const localLabel=target.toLocaleString()+" ("+(Intl.DateTimeFormat().resolvedOptions().timeZone||"local time")+")";
     const btn=$("history-run");btn.disabled=true;$("log").textContent="";
-    const start=new Date(date+"T00:00:00Z"),endDate=new Date(start.getTime()+86400000).toISOString().slice(0,10),zip=new JSZip(),manifest={archive_type:"historical_event",date_utc:date,center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
+    const zip=new JSZip(),manifest={archive_type:"historical_event",selected_local_time:localLabel,selected_time_utc:target.toISOString(),utc_date:date,utc_hour:targetHour,archive_window_utc:{start:windowStart,end:windowEnd},center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
     const fail=(source,e)=>{manifest.errors.push(source+": "+e.message);say("FAILED "+source+": "+e.message);};
     const save=async(path,url,desc)=>{try{const data=await download(url);zip.file(path,data,{compression:"STORE"});manifest.files[path]=desc;return true;}catch(e){fail(path,e);return false;}};
-    say("Historical archive for "+date+" UTC, centered "+lat+","+lon+" ±"+radius+" km.");
+    say("Historical archive for "+localLabel+"; UTC "+target.toISOString()+", centered "+lat+","+lon+" ±"+radius+" km.");
     // NWS warning archive: use IEM's date-indexed NWS text product archive for VTEC products.
     try{
-      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&sdate="+date+"T00:00:00Z&edate="+endDate+"T00:00:00Z&limit=9999&fmt=text";
+      const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=ALL&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
       const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
       zip.file("warnings/iem_afos_"+date+".txt",t);manifest.files["warnings/iem_afos_"+date+".txt"]="IEM AFOS text archive for the selected UTC date; includes available warning and discussion text products.";
     }catch(e){fail("IEM warning/text archive",e);}
@@ -55,7 +63,7 @@
     // GLM full-day files; GLM is satellite optical groups/events/flashes, not ground-based stroke data.
     try{
       const base="https://noaa-goes19.s3.amazonaws.com/GLM-L2-LCFA/"+start.getUTCFullYear()+"/"+doy(start)+"/";
-      let files=[];for(let h=0;h<24;h++){const prefix=base+pad(h)+"/";try{files.push(...await xml(prefix+"?list-type=2"));}catch(e){manifest.missing.push("GLM hour "+pad(h)+": "+e.message);}}
+      let files=[];for(let h=targetHour;h<=targetHour;h++){const prefix=base+pad(h)+"/";try{files.push(...await xml(prefix+"?list-type=2"));}catch(e){manifest.missing.push("GLM hour "+pad(h)+": "+e.message);}}
       say("GLM: "+files.length+" objects listed.");
       for(let i=0;i<files.length;i++){const f=files[i],name=f.key.split("/").pop();await save("lightning/GLM-L2-LCFA/"+name,"https://noaa-goes19.s3.amazonaws.com/"+f.key,"GOES-19 GLM Level 2 LCFA NetCDF; satellite optical lightning product, full sector.");if((i+1)%50===0)say("GLM "+(i+1)+"/"+files.length);}
       if(!files.length)manifest.missing.push("No GOES-19 GLM files found/listed for this date (archive coverage may not extend to the date).");
@@ -95,19 +103,23 @@
     zip.file("README.txt","ATMOSPHERE SNAPSHOT — HISTORICAL EVENT\nUTC date: "+date+"\nCenter: "+lat+","+lon+"\nRadius: "+radius+" km\n\nLevel II and Level III were queried independently. Missing products are listed in manifest.json.\nGLM is satellite optical lightning data, not ground-network strokes.\nSurface fronts are preserved as raw WPC CODSUS text bulletins at both standard and high resolution when available.\n\nFiles: "+Object.keys(manifest.files).length+"\nMissing listings: "+manifest.missing.length+"\nErrors: "+manifest.errors.length+"\n");
     say("Building ZIP...");
     const blob=await zip.generateAsync({type:"blob",compression:"DEFLATE"});
-    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="atmosphere_history_"+date+".zip";a.click();
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="atmosphere_history_"+target.toISOString().replace(/[:.]/g,"-")+".zip";a.click();
     say("Finished: "+Object.keys(manifest.files).length+" files, "+manifest.missing.length+" missing listings, "+manifest.errors.length+" errors.");
     btn.disabled=false;
   }
   window.addEventListener("DOMContentLoaded",()=>{
     const bar=$("bar");if(!bar)return;
     const panel=document.createElement("div");panel.id="history-panel";panel.style.cssText="display:none;position:absolute;z-index:20;left:50%;top:12px;transform:translateX(-50%);background:#111;border:1px solid #888;border-radius:10px;padding:14px;max-width:95vw;color:white;box-shadow:0 4px 24px #000";
-    panel.innerHTML='<b>Historical event archive (UTC)</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:end"><label>Date <input id="hist-date" type="date"></label><label>Center latitude <input id="hist-lat" type="number" step="0.001" value="33.4936" style="width:95px"></label><label>Longitude <input id="hist-lon" type="number" step="0.001" value="-117.1484" style="width:105px"></label><label>Radius km <input id="hist-radius" type="number" min="10" max="500" value="150" style="width:65px"></label><button id="history-run">Archive date</button><button id="history-close">Close</button></div><small style="display:block;margin-top:8px">Level II and Level III are both queried independently. Historical availability depends on each provider.</small>';
+    const tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"your local time zone";
+    panel.innerHTML='<b>Historical event archive (your local time)</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:end"><label>Date <input id="hist-date" type="date"></label><label>Time <select id="hist-hour"></select> : <select id="hist-minute"></select> <select id="hist-ampm"><option>AM</option><option>PM</option></select></label><label>Center latitude <input id="hist-lat" type="number" step="0.001" value="33.4936" style="width:95px"></label><label>Longitude <input id="hist-lon" type="number" step="0.001" value="-117.1484" style="width:105px"></label><label>Radius km <input id="hist-radius" type="number" min="10" max="500" value="150" style="width:65px"></label><button id="history-run">Archive time</button><button id="history-close">Close</button></div><small style="display:block;margin-top:8px">Time is entered in '+tz+'. Radar and GLM are collected for the corresponding UTC hour; warnings, MCDs and surface bulletins use a ±3-hour UTC window.</small>';
     document.body.appendChild(panel);
     const b=document.createElement("button");b.id="history-button";b.textContent="History";b.type="button";bar.appendChild(b);
     b.onclick=()=>{panel.style.display=panel.style.display==="none"?"block":"none";};
     $("history-close").onclick=()=>panel.style.display="none";
     $("history-run").onclick=run;
-    const d=new Date();$("hist-date").value=ymd(d).replace(/(\d{4})(\d{2})(\d{2})/,"$1-$2-$3");
+    for(let h=1;h<=12;h++) $("hist-hour").add(new Option(String(h),String(h)));
+    for(let m=0;m<60;m+=5) $("hist-minute").add(new Option(pad(m),String(m)));
+    const d=new Date();$("hist-date").value=d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+    const h=d.getHours();$("hist-hour").value=String(h%12||12);$("hist-minute").value=String(Math.floor(d.getMinutes()/5)*5);$("hist-ampm").value=h>=12?"PM":"AM";
   });
 })();
