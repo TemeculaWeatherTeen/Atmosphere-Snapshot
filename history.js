@@ -49,7 +49,7 @@
     const frontProducts=[{header:"ASUS01",label:"standard"},{header:"ASUS02",label:"high_resolution"}];
     for(const fp of frontProducts){
       try{
-        const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+windowStart+"&edate="+windowEnd&limit=9999&fmt=text";
+        const u="https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii="+fp.header+"&sdate="+windowStart+"&edate="+windowEnd+"&limit=9999&fmt=text";
         const r=await fetch(u);if(!r.ok)throw Error("HTTP "+r.status);const t=await r.text();
         const path="surface_analysis/CODSUS_"+fp.label+"_"+date+".txt";
         if(!t.trim()){manifest.missing.push("WPC CODSUS "+fp.header+": no coded surface-front bulletins returned for selected date.");continue;}
