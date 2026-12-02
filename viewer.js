@@ -266,9 +266,11 @@ async function buildItems() {
   const glm = [];
   for (const path of names) {
     let m;
-    if ((m = path.match(/^radar\/level3\/(\w+)\/\w+?_(\w{3})_/))) {
-      add("Radar (Level 3)", m[1] + " - " + (l3[m[2]] || m[2]) + (/NST|NHI|NTV/.test(m[2]) ? " (not drawable)" : ""), renderL3, {path});
-    } else if ((m = path.match(/^radar\/level2\/(\w+)\//))) {
+    if ((m = path.match(/^radar\/level3\/([^/]+)\/([^/]+)$/))) {
+      const codeMatch = m[2].match(/(?:^|_)(N0B|N0G|N0S|N0C|N0H|N0X|NCR|NET|DVL|NST|NHI|NTV)(?:_|\.)/i);
+      const code = codeMatch ? codeMatch[1].toUpperCase() : (m[2].match(/_([A-Z0-9]{3})_/) || [])[1] || "L3";
+      add("Radar (Level 3)", m[1] + " - " + (l3[code] || code) + (/NST|NHI|NTV/.test(code) ? " (not drawable)" : ""), renderL3, {path});
+    } else if ((m = path.match(/^radar\/level2\/([^/]+)\//))) {
       const station = stations.find(s => s.id === m[1]);
       if (station) for (const [mo, label] of [["REF","REF"],["VEL","VEL"],["SW ","SPECTRUM WIDTH"],["ZDR","ZDR"],["RHO","CC"],["PHI","PHI"]]) add("Radar (Level 2)", m[1] + " - " + label + " (L2)", renderL2, {path, station, moment:mo});
     } else if (/^mrms\/.*grib2\.gz$/.test(path)) add("MRMS", "MRMS - COMPOSITE REF", renderGrib, {path, index:0, field:"MRMS"});
@@ -295,10 +297,17 @@ async function buildItems() {
     else if (path === "terrain/elevation_float32.bin") add("Terrain", "TERRAIN - ELEVATION", renderTerrain, {path});
     else if (path.endsWith(".geojson")) add(path.startsWith("spc") ? "SPC outlooks" : "Warnings", path.split("/").pop().replace(".geojson", "").toUpperCase(), async () => drawGeoJSON(JSON.parse(await zip.file(path).async("string"))), {path});
     else if (/^(spc|warnings|atmosphere|surface_analysis)\/.*\.(txt|json)$/.test(path)) add("Text and data", path, async () => showText(await zip.file(path).async("string")), {path});
+    else {
+      const lower = path.toLowerCase();
+      if (/\.(png|jpg|jpeg|webp|gif)$/.test(lower)) add("Other images", path, async () => showImage(URL.createObjectURL(await zip.file(path).async("blob"))), {path});
+      else if (/\.(txt|json|xml|csv|md|log)$/.test(lower)) add("Other archive data", path, async () => showText(await zip.file(path).async("string")), {path});
+      else add("Other archive files", path, async () => showText("File is present in the ZIP but has no dedicated map decoder yet.\n\nPath: " + path), {path});
+    }
   }
   if (glm.length) add("Satellite NetCDF", "GOES - LIGHTNING FLASHES (GLM)", renderGlm, {paths:glm});
   items.sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
   const sel = el("vsel"); sel.innerHTML = "";
+  note("ZIP indexed: " + names.length + " files found; " + items.length + " selectable entries built.");
   let group, og;
   items.forEach((it, i) => {
     if (it.group !== group) { group = it.group; og = document.createElement("optgroup"); og.label = group; sel.appendChild(og); }
