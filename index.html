@@ -205,6 +205,37 @@ async function isBlank(blob) {
   for (let i = 3; i < d.length; i += 4) if (d[i]) return false;
   return true;
 }
+async function surfaceFrontSnapshot(zip, manifest, fail) {
+  log("Latest WPC surface fronts...");
+  const issuedAt = new Date().toISOString();
+  const products = [
+    {name:"standard", header:"ASUS01"},
+    {name:"high_resolution", header:"ASUS02"}
+  ];
+  const result = {source:"WPC Coded Surface Bulletin via Iowa Environmental Mesonet near-real-time AFOS archive", captured_utc:issuedAt, products:{}};
+  for (const p of products) {
+    const path = "surface_analysis/live_CODSUS_" + p.name + ".txt";
+    try {
+      const url = "https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&ttaaii=" + p.header + "&fmt=text&limit=1";
+      const r = await xfetch(url);
+      if (!r.ok) throw new Error(r.status + " " + url);
+      const text = await r.text();
+      if (!text.trim()) throw new Error("No recent bulletin returned");
+      zip.file(path, text);
+      manifest.files[path] = "Latest available WPC coded surface frontal positions (" + p.header + ", " + p.name.replace("_"," ") + " resolution). Captured " + issuedAt + "; bulletin's own issue/valid time is preserved in the text.";
+      result.products[p.name] = {wmo_header:p.header, file:path, status:"archived"};
+      log("Surface fronts " + p.header + " saved.");
+    } catch (e) {
+      result.products[p.name] = {wmo_header:p.header, status:"unavailable", error:e.message};
+      fail("live surface fronts " + p.header, e);
+    }
+  }
+  result.notes = "These are analyzed frontal positions, not forecast fronts. Captured time is when this snapshot requested the latest bulletin; use the bulletin's own timestamps for its analysis time.";
+  zip.file("surface_analysis/live_metadata.json", JSON.stringify(result, null, 2));
+  manifest.files["surface_analysis/live_metadata.json"] = "Capture metadata and availability for live WPC coded surface bulletins.";
+  manifest.surface_analysis = result;
+}
+
 async function extras(b, center, zip, manifest, fail) {
   const bb = [mx(b.west), my(b.south), mx(b.east), my(b.north)].join(",");
   manifest.image_bbox_epsg3857 = bb.split(",").map(Number);
@@ -495,6 +526,9 @@ async function snapshot() {
       } catch (e) { fail("spc discussion day " + d, e); }
     }
   } catch (e) { fail("spc", e); }
+
+  /* Latest WPC analyzed surface fronts (independent of History mode) */
+  try { await surfaceFrontSnapshot(zip, manifest, fail); } catch (e) { fail("live surface fronts", e); }
 
   /* Satellite, terrain, cropped radar image */
   try { await extras(b, center, zip, manifest, fail); }
