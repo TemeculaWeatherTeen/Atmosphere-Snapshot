@@ -408,6 +408,29 @@ async function mrmsSnapshot(now, zip, manifest, fail) {
   } catch (e) { fail("MRMS", e); }
 }
 
+/* ---------- Connection test: tells apart "no network", "source blocked" and "proxy broken" ---------- */
+async function probe(url) {
+  const c = new AbortController(), timer = setTimeout(() => c.abort(), 15000);
+  try { const r = await fetch(url, {signal:c.signal, cache:"no-store"}); return "HTTP " + r.status; }
+  catch (e) { return "FAILED (" + e.name + ": " + e.message + ")"; }
+  finally { clearTimeout(timer); }
+}
+async function diagnose() {
+  const out = ["Page: " + location.href.split("?")[0], "Online: " + navigator.onLine, "Browser: " + navigator.userAgent];
+  const tests = {
+    "this site":"decoders.js?test=" + Date.now(),
+    "cdnjs":"https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js",
+    "Open-Meteo":"https://api.open-meteo.com/v1/forecast?latitude=33&longitude=-117&hourly=temperature_2m&forecast_hours=1",
+    "weather.gov":"https://api.weather.gov/alerts/active?status=actual&point=33,-117",
+    "radar bucket":"https://unidata-nexrad-level3.s3.amazonaws.com/?list-type=2&max-keys=1"
+  };
+  for (const [name, url] of Object.entries(tests)) {
+    out.push(name + " direct: " + await probe(url));
+    if (PROXY && url.startsWith("https://") && name !== "cdnjs") out.push(name + " via proxy: " + await probe(PROXY + "/?url=" + encodeURIComponent(url)));
+  }
+  return out.join("\n");
+}
+
 /* ---------- Snapshot ---------- */
 async function snapshot() {
   const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
@@ -526,16 +549,23 @@ async function snapshot() {
     } catch (e) { fail("radar", e); }
   }
 
+  let diag = "";
+  if (manifest.errors.length) {
+    log("Testing connections...");
+    diag = "\nCONNECTION TEST\n" + await diagnose() + "\n";
+    log(diag);
+  }
+
   /* README + zip */
   zip.file("manifest.json", JSON.stringify(manifest, null, 1));
-  zip.file("README.txt", "ATMOSPHERE SNAPSHOT\nCreated (UTC): " + manifest.created_utc + "\nBox: N" + b.north.toFixed(3) + " S" + b.south.toFixed(3) + " W" + b.west.toFixed(3) + " E" + b.east.toFixed(3) + "\n\nFILES\n" + Object.entries(manifest.files).map(([k, v]) => k + "\n   " + v).join("\n") + "\n\nL3 product codes: N0B base reflectivity, N0G base velocity, N0S storm-relative velocity, NCR composite reflectivity, NET echo tops, DVL VIL, NST storm tracking, NHI hail index, NTV tornado vortex signature.\nL2/L3 files are raw NEXRAD formats (open with Py-ART, MetPy, GR2Analyst, etc.).\n\nERRORS\n" + (manifest.errors.join("\n") || "none") + "\n");
+  zip.file("README.txt", "ATMOSPHERE SNAPSHOT\nCreated (UTC): " + manifest.created_utc + "\nBox: N" + b.north.toFixed(3) + " S" + b.south.toFixed(3) + " W" + b.west.toFixed(3) + " E" + b.east.toFixed(3) + "\n\nFILES\n" + Object.entries(manifest.files).map(([k, v]) => k + "\n   " + v).join("\n") + "\n\nL3 product codes: N0B base reflectivity, N0G base velocity, N0S storm-relative velocity, NCR composite reflectivity, NET echo tops, DVL VIL, NST storm tracking, NHI hail index, NTV tornado vortex signature.\nL2/L3 files are raw NEXRAD formats (open with Py-ART, MetPy, GR2Analyst, etc.).\n\nERRORS\n" + (manifest.errors.join("\n") || "none") + "\n" + diag);
   log("Zipping...");
   const blob = await zip.generateAsync({type:"blob", compression:"DEFLATE"}, m => { if (Math.round(m.percent) % 20 === 0) log("zip " + Math.round(m.percent) + "%"); });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
   a.download = "atmosphere_" + t0.toISOString().replace(/[:.]/g, "-") + ".zip"; a.click();
   log("Done (" + (blob.size/1e6).toFixed(1) + " MB), " + manifest.errors.length + " errors");
   btn.disabled = false;
-  try { $("log").style.display = "none"; await Viewer.load(zip); }
+  try { if (!manifest.errors.length) $("log").style.display = "none"; await Viewer.load(zip); }
   catch (e) { log("Viewer: " + e.message); }
 }
 $("snap").onclick = snapshot;
