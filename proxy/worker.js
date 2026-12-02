@@ -2,6 +2,8 @@
 // Usage: https://<worker>.workers.dev/?url=<encoded https URL>
 const SITE = "https://temeculaweatherteen.github.io";
 const HOSTS = new Set([
+  "noaa-hrrr-bdp-pds.s3.amazonaws.com",
+  "noaa-rrfs-ops-pds.s3.amazonaws.com",
   "unidata-nexrad-level2.s3.amazonaws.com",
   "unidata-nexrad-level3.s3.amazonaws.com",
   "api.weather.gov",
@@ -16,13 +18,16 @@ const deny = (status, msg) => new Response(msg, { status, headers: cors });
 export default {
   async fetch(request) {
     if (request.headers.get("Origin") !== SITE) return deny(403, "origin not allowed");
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "Range" } });
     if (request.method !== "GET") return deny(405, "GET only");
     let target;
     try { target = new URL(new URL(request.url).searchParams.get("url")); }
     catch { return deny(400, "missing or bad url"); }
     if (target.protocol !== "https:" || !HOSTS.has(target.hostname)) return deny(403, "host not allowed");
+    const range = request.headers.get("Range");
     const upstream = await fetch(target, {
       headers: {
+        ...(range && { "Range": range }),
         "User-Agent": "AtmosphereSnapshot (" + SITE + ")",
         "Accept": request.headers.get("Accept") || "*/*",
       },

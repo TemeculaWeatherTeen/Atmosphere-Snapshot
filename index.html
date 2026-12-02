@@ -12,7 +12,7 @@
   #map{position:absolute;inset:0;background:#000}
   #box{position:absolute;left:50%;top:50%;border:2px solid #fff;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.6);z-index:5}
   #dims{position:absolute;left:0;top:-24px;font-size:12px;white-space:nowrap;text-shadow:0 0 4px #000}
-  #bar{position:absolute;left:0;right:0;bottom:0;padding:14px;display:flex;gap:12px;align-items:center;justify-content:center;z-index:10;background:linear-gradient(transparent,rgba(0,0,0,.85))}
+  #bar{position:absolute;left:0;right:0;bottom:0;padding:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;z-index:10;background:linear-gradient(transparent,rgba(0,0,0,.85))}
   button{background:#fff;color:#000;border:0;border-radius:8px;padding:12px 22px;font-size:16px;font-weight:600;cursor:pointer}
   button:disabled{opacity:.5;cursor:wait}
   label{font-size:13px;display:flex;gap:5px;align-items:center}
@@ -27,6 +27,8 @@
   <label><input type="checkbox" id="l2" checked>Level 2</label>
   <label><input type="checkbox" id="l3" checked>Level 3</label>
   <label>Max stations <input type="number" id="maxst" value="10" min="1" max="40" style="width:50px"></label>
+  <label><input type="checkbox" id="hrrr" checked>HRRR</label>
+  <label><input type="checkbox" id="rrfs" checked>RRFS</label>
   <button id="snap">Snapshot Atmosphere</button>
 </div>
 
@@ -233,6 +235,69 @@ async function extras(b, center, zip, manifest, fail) {
   } catch (e) { fail("terrain", e); }
 }
 
+/* ---------- HRRR / RRFS (selected GRIB2 messages, via .idx byte ranges) ---------- */
+const SFC_RE = /^(REFC:|REFD:1000 m|(TMP|DPT|RH):2 m |[UV]GRD:10 m |GUST:surface|(CAPE|CIN):|HLCY:|MXUPHL:|PWAT:|(MSLMA|MSLET|PRMSL):|APCP:|VIS:surface|HGT:cloud ceiling|V[UV]CSH:)/;
+const PRS_RE = /^(HGT|TMP|RH|DPT|UGRD|VGRD):(925|850|700|500|250) mb:/;
+const MODELS = {
+  hrrr: {name:"HRRR", files:["sfc","prs"], url:(d, h, f, k) => "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr." + d + "/conus/hrrr.t" + h + "z.wrf" + k + "f" + pad(f) + ".grib2"},
+  rrfs: {name:"RRFS", files:["2dfld","prslev"], url:(d, h, f, k) => "https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs." + d + "/" + h + "/rrfs.t" + h + "z." + k + ".3km.f" + String(f).padStart(3, "0") + ".conus.grib2"}
+};
+function pickRanges(idx, re) {
+  const rows = idx.trim().split("\n").map(l => { const p = l.split(":"); return {start:+p[1], desc:p.slice(3).join(":")}; });
+  const out = new Map();
+  rows.forEach((r, i) => {
+    if (!re.test(r.desc)) return;
+    const next = rows.slice(i+1).find(x => x.start > r.start);
+    const m = out.get(r.start) || {start:r.start, end:next ? next.start-1 : "", fields:[]};
+    m.fields.push(r.desc); out.set(r.start, m);
+  });
+  return [...out.values()];
+}
+/* newest cycle that has both files for the forecast hour valid now */
+async function findRun(m, now) {
+  const valid = new Date(Math.round(now.getTime()/3600000)*3600000);
+  for (let f = 0; f <= 8; f++) {
+    const c = new Date(valid.getTime() - f*3600000);
+    const d = c.getUTCFullYear() + pad(c.getUTCMonth()+1) + pad(c.getUTCDate()), h = pad(c.getUTCHours());
+    try {
+      const urls = m.files.map(k => m.url(d, h, f, k));
+      const idx = await Promise.all(urls.map(u => getText(u + ".idx")));
+      return {cycle:d + " " + h + "Z", fhr:f, valid:valid.toISOString(), urls, idx};
+    } catch (e) {}
+  }
+  throw new Error("no run found for the current time");
+}
+async function modelSnapshot(id, now, zip, manifest, fail) {
+  const m = MODELS[id];
+  try {
+    log(m.name + ": finding latest run...");
+    const run = await findRun(m, now);
+    log(m.name + " " + run.cycle + " f" + pad(run.fhr));
+    for (let i = 0; i < m.files.length; i++) {
+      const kind = m.files[i], url = run.urls[i];
+      try {
+        const msgs = pickRanges(run.idx[i], i === 0 ? SFC_RE : PRS_RE);
+        if (!msgs.length) throw new Error("no matching fields in index");
+        log(m.name + " " + kind + ": " + msgs.length + " messages...");
+        const parts = await pool(msgs, 4, async g => {
+          try {
+            const r = await xfetch(url, {headers:{Range:"bytes=" + g.start + "-" + g.end}});
+            if (r.status !== 206) throw new Error("status " + r.status);
+            return {...g, data:await r.arrayBuffer()};
+          } catch (e) { fail(m.name + " " + g.fields[0], e); return null; }
+        });
+        const ok = parts.filter(Boolean);
+        if (!ok.length) throw new Error("nothing downloaded");
+        const p = "models/" + id + "/" + id + "_" + run.cycle.replace(" ", "_") + "_f" + pad(run.fhr) + "_" + kind + ".grib2";
+        zip.file(p, await new Blob(ok.map(x => x.data)).arrayBuffer());
+        zip.file(p + ".fields.txt", ok.flatMap(x => x.fields).join("\n") + "\n");
+        manifest.files[p] = m.name + " cycle " + run.cycle + ", forecast hour " + run.fhr + ", valid " + run.valid + ". Selected " + kind + " fields, FULL CONUS grid (not cropped to the box).";
+        manifest.files[p + ".fields.txt"] = "Fields contained in the GRIB2 file above.";
+      } catch (e) { fail(m.name + " " + kind, e); }
+    }
+  } catch (e) { fail(m.name, e); }
+}
+
 /* ---------- Snapshot ---------- */
 async function snapshot() {
   const btn = $("snap"); btn.disabled = true; $("log").textContent = "";
@@ -301,6 +366,9 @@ async function snapshot() {
   /* Satellite, terrain, cropped radar image */
   try { await extras(b, center, zip, manifest, fail); }
   catch (e) { fail("imagery/terrain", e); }
+
+  /* Models */
+  for (const id of ["hrrr","rrfs"]) if ($(id).checked) await modelSnapshot(id, t0, zip, manifest, fail);
 
   /* Radar */
   if ($("l2").checked || $("l3").checked) {
