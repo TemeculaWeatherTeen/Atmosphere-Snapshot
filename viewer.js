@@ -374,7 +374,28 @@ async function load(source) {
   const manifestFile = zip.file("manifest.json");
   if (!manifestFile) throw new Error("This ZIP has no manifest.json; it is not an Atmosphere Snapshot archive.");
   manifest = JSON.parse(await manifestFile.async("string"));
-  if (!manifest.bounds) throw new Error("manifest.json is missing map bounds.");
+  // Older historical archives store center + radius_km instead of bounds.
+  if (!manifest.bounds && manifest.map_bounds) manifest.bounds = manifest.map_bounds;
+  if (!manifest.bounds && manifest.center && Number.isFinite(Number(manifest.center.lat)) &&
+      Number.isFinite(Number(manifest.center.lon)) && Number.isFinite(Number(manifest.radius_km))) {
+    const lat = Number(manifest.center.lat), lon = Number(manifest.center.lon);
+    const angular = Number(manifest.radius_km) / 6371.0088;
+    const latDelta = angular * R2D;
+    const lonRatio = Math.sin(angular) / Math.cos(lat * D2R);
+    const lonDelta = Math.asin(Math.max(-1, Math.min(1, lonRatio))) * R2D;
+    manifest.bounds = {
+      north: Math.min(85.051129, lat + latDelta),
+      south: Math.max(-85.051129, lat - latDelta),
+      east: lon + lonDelta,
+      west: lon - lonDelta
+    };
+  }
+  const b = manifest.bounds;
+  if (!b || ![b.north, b.south, b.east, b.west].every(v => Number.isFinite(Number(v))) ||
+      Number(b.north) <= Number(b.south) || Number(b.east) <= Number(b.west)) {
+    throw new Error("manifest.json is missing valid map bounds (or center/radius_km).");
+  }
+  manifest.bounds = {north:Number(b.north), south:Number(b.south), east:Number(b.east), west:Number(b.west)};
   setOpen(true);
   await ensureMapReady();
   map2.resize();
