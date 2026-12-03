@@ -425,11 +425,5 @@ el("palreset").onclick = () => {
 el("vsel").onchange = render;
 el("vvar").onchange = render;
 el("vclose").onclick = () => setOpen(false);
-el("openzip").onchange = async e => {
-  const f = e.target.files[0];
-  if (f) try { note("Opening ZIP and waiting for map style..."); await load(await JSZip.loadAsync(f)); }
-  catch (err) { note("ZIP viewer error: " + err.message); log("Could not open zip: " + err.message); }
-  finally { e.target.value = ""; }
-};
 window.Viewer = {load};
 })();
