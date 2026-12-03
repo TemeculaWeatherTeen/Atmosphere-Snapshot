@@ -25,7 +25,9 @@
     const windowEnd=new Date(target.getTime()+3*3600000).toISOString().replace(".000","");
     const localLabel=target.toLocaleString()+" ("+(Intl.DateTimeFormat().resolvedOptions().timeZone||"local time")+")";
     const btn=$("history-run");btn.disabled=true;$("log").textContent="";
-    const zip=new JSZip(),manifest={archive_type:"historical_event",selected_local_time:localLabel,selected_time_utc:target.toISOString(),utc_date:date,utc_hour:targetHour,archive_window_utc:{start:windowStart,end:windowEnd},center:{lat,lon},radius_km:radius,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
+    const angular=radius/6371.0088,latDelta=angular*180/Math.PI,lonDelta=Math.asin(Math.max(-1,Math.min(1,Math.sin(angular)/Math.cos(lat*Math.PI/180))))*180/Math.PI;
+    const bounds={north:Math.min(85.051129,lat+latDelta),south:Math.max(-85.051129,lat-latDelta),east:lon+lonDelta,west:lon-lonDelta};
+    const zip=new JSZip(),manifest={archive_type:"historical_event",selected_local_time:localLabel,selected_time_utc:target.toISOString(),utc_date:date,utc_hour:targetHour,archive_window_utc:{start:windowStart,end:windowEnd},center:{lat,lon},radius_km:radius,bounds,created_utc:new Date().toISOString(),files:{},sources:{},missing:[],errors:[]};
     const fail=(source,e)=>{manifest.errors.push(source+": "+e.message);say("FAILED "+source+": "+e.message);};
     const save=async(path,url,desc)=>{try{const data=await download(url);zip.file(path,data,{compression:"STORE"});manifest.files[path]=desc;return true;}catch(e){fail(path,e);return false;}};
     say("Historical archive for "+localLabel+"; UTC "+target.toISOString()+", centered "+lat+","+lon+" ±"+radius+" km.");
