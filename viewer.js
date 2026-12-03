@@ -399,8 +399,8 @@ async function load(source) {
   setOpen(true);
   await ensureMapReady();
   map2.resize();
-  const b = manifest.bounds;
-  map2.fitBounds([[b.west, b.south], [b.east, b.north]], {padding:20, duration:0});
+  const bounds = manifest.bounds;
+  map2.fitBounds([[bounds.west, bounds.south], [bounds.east, bounds.north]], {padding:20, duration:0});
   await buildItems();
   if (!items.length) {
     note("ZIP opened, but no supported display products were found. Check manifest.json and the archive file list.");
